@@ -50,26 +50,32 @@ router.post('/register', validateRegistration, async (req, res) => {
 
     // Insert new restaurant with sanitized data
     const sql = 'INSERT INTO Restaurant (name, email, password, phone_number, address, description) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id';
-    const { rows } = await db.query(sql, [
-      sanitizedData.name, 
-      sanitizedData.email, 
-      hashedPassword, 
-      sanitizedData.phone_number, 
-      sanitizedData.address, 
-      sanitizedData.description
-    ]);
-    
-    const restaurantId = rows[0].id;
+    const restaurantId = await db.withTransaction(async (client) => {
+      const { rows } = await client.query(sql, [
+        sanitizedData.name,
+        sanitizedData.email,
+        hashedPassword,
+        sanitizedData.phone_number,
+        sanitizedData.address,
+        sanitizedData.description
+      ]);
+      const id = rows[0].id;
+      for (const sectionName of ['Drinks', 'Starters', 'Main Course', 'Desserts', 'Sides', 'Sauces']) {
+        await client.query(
+          'INSERT INTO Section (name, restaurant_id) VALUES ($1, $2) ON CONFLICT (restaurant_id, name) DO NOTHING',
+          [sectionName, id]
+        );
+      }
+      return id;
+    });
     console.log('Restaurant registered successfully:', restaurantId);
     
-    // Send welcome email (optional - don't fail registration if email fails)
-    try {
-      await emailService.sendWelcomeEmail(email, name);
-      console.log(`Welcome email sent to ${email}`);
-    } catch (emailError) {
-      console.error('Failed to send welcome email:', emailError);
-      // Continue anyway - don't fail registration due to email issues
-    }
+    // Send welcome email in the background — a slow or misconfigured SMTP
+    // server must never block or fail registration.
+    Promise.resolve()
+      .then(() => emailService.sendWelcomeEmail(email, name))
+      .then(() => console.log(`Welcome email sent to ${email}`))
+      .catch((emailError) => console.error('Failed to send welcome email:', emailError));
     
     res.status(201).json({
       message: 'Restaurant registered successfully',
@@ -77,7 +83,7 @@ router.post('/register', validateRegistration, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/register:', err);
-    res.status(500).json({ error: 'Failed to register restaurant', details: err.message });
+    res.status(500).json({ error: 'Failed to register restaurant' });
   }
 });
 
@@ -106,7 +112,7 @@ router.post('/login', validateLogin, async (req, res) => {
     // Generate JWT token
     const token = jwt.sign(
       { restaurant_id: restaurant.id, email: restaurant.email },
-      process.env.JWT_SECRET || 'your-secret-key',
+      process.env.JWT_SECRET,
       { expiresIn: '24h' }
     );
 
@@ -127,7 +133,7 @@ router.post('/login', validateLogin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/login:', err);
-    res.status(500).json({ error: 'Failed to login', details: err.message });
+    res.status(500).json({ error: 'Failed to login' });
   }
 });
 
@@ -141,7 +147,7 @@ router.post('/forgot-password', validateForgotPassword, async (req, res) => {
 
   try {
     // Check if email exists
-    const [rows] = await db.query('SELECT id, name, email FROM Restaurant WHERE email = ?', [sanitizedEmail]);
+    const { rows } = await db.query('SELECT id, name, email FROM Restaurant WHERE email = $1', [sanitizedEmail]);
     
     if (rows.length === 0) {
       // Don't reveal if email exists or not for security
@@ -158,7 +164,7 @@ router.post('/forgot-password', validateForgotPassword, async (req, res) => {
 
     // Store reset token in database
     await db.query(
-      'UPDATE Restaurant SET reset_token = ?, reset_token_expiry = ? WHERE id = ?',
+      'UPDATE Restaurant SET reset_token = $1, reset_token_expiry = $2 WHERE id = $3',
       [resetToken, resetTokenExpiry, restaurant.id]
     );
 
@@ -187,7 +193,7 @@ router.post('/forgot-password', validateForgotPassword, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/forgot-password:', err);
-    res.status(500).json({ error: 'Failed to process password reset request', details: err.message });
+    res.status(500).json({ error: 'Failed to process password reset request' });
   }
 });
 
@@ -200,8 +206,8 @@ router.post('/reset-password', validateResetPassword, async (req, res) => {
 
   try {
     // Find restaurant with valid reset token
-    const [rows] = await db.query(
-      'SELECT id, email FROM Restaurant WHERE reset_token = ? AND reset_token_expiry > NOW()',
+    const { rows } = await db.query(
+      'SELECT id, email FROM Restaurant WHERE reset_token = $1 AND reset_token_expiry > NOW()',
       [token]
     );
     
@@ -216,7 +222,7 @@ router.post('/reset-password', validateResetPassword, async (req, res) => {
 
     // Update password and clear reset token
     await db.query(
-      'UPDATE Restaurant SET password = ?, reset_token = NULL, reset_token_expiry = NULL WHERE id = ?',
+      'UPDATE Restaurant SET password = $1, reset_token = NULL, reset_token_expiry = NULL WHERE id = $2',
       [hashedPassword, restaurant.id]
     );
 
@@ -227,7 +233,7 @@ router.post('/reset-password', validateResetPassword, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/reset-password:', err);
-    res.status(500).json({ error: 'Failed to reset password', details: err.message });
+    res.status(500).json({ error: 'Failed to reset password' });
   }
 });
 
@@ -242,8 +248,8 @@ router.post('/verify-reset-token', async (req, res) => {
   }
 
   try {
-    const [rows] = await db.query(
-      'SELECT email FROM Restaurant WHERE reset_token = ? AND reset_token_expiry > NOW()',
+    const { rows } = await db.query(
+      'SELECT email FROM Restaurant WHERE reset_token = $1 AND reset_token_expiry > NOW()',
       [token]
     );
     
@@ -257,7 +263,7 @@ router.post('/verify-reset-token', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/verify-reset-token:', err);
-    res.status(500).json({ error: 'Failed to verify reset token', details: err.message });
+    res.status(500).json({ error: 'Failed to verify reset token' });
   }
 });
 

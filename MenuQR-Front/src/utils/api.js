@@ -20,7 +20,7 @@ const createHeaders = (additionalHeaders = {}, isFormData = false) => {
   Object.assign(headers, additionalHeaders);
 
   const token = getAuthToken();
-  if (token) {
+  if (token && !headers.Authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
 
@@ -33,17 +33,17 @@ const apiRequest = async (endpoint, options = {}) => {
   const isFormData = options.body instanceof FormData;
   
   const config = {
-    headers: createHeaders(options.headers, isFormData),
     ...options,
+    headers: createHeaders(options.headers, isFormData),
   };
 
   try {
     const response = await fetch(url, config);
     let data;
-    
+
     try {
       data = await response.json();
-    } catch (jsonError) {
+    } catch {
       // If response is not JSON, use the status text as the error message
       if (!response.ok) {
         throw new Error(response.statusText || 'Request failed');
@@ -53,16 +53,20 @@ const apiRequest = async (endpoint, options = {}) => {
     }
 
     if (!response.ok) {
-      // Handle authentication errors
-      if (response.status === 401 || response.status === 403) {
-        // Token is invalid or expired
+      // An expired/invalid session on a protected endpoint: drop the token and
+      // let AuthContext + ProtectedRoute send the user to /login. Auth
+      // endpoints (e.g. a wrong password on /auth/login also returns 401) and
+      // public pages must not be hard-redirected — that wiped the login error
+      // and kicked customers off the menu when a stale token was stored.
+      const isAuthEndpoint = endpoint.startsWith('/auth/');
+      const sentToken = Boolean(config.headers.Authorization) && !options.headers?.Authorization;
+      if ((response.status === 401 || response.status === 403) && sentToken && !isAuthEndpoint) {
         localStorage.removeItem('authToken');
-        window.location.href = '/login';
-        throw new Error('Authentication required');
+        window.dispatchEvent(new Event('auth:expired'));
       }
-      
+
       // Create a custom error with response data
-      const error = new Error(data.error || `HTTP error! status: ${response.status}`);
+      const error = new Error(data.error || data.message || `HTTP error! status: ${response.status}`);
       error.response = { data, status: response.status };
       throw error;
     }
@@ -70,14 +74,14 @@ const apiRequest = async (endpoint, options = {}) => {
     return data;
   } catch (error) {
     console.error(`API request failed for ${endpoint}:`, error);
-    
+
     // If it's not our custom error, wrap it to ensure consistent structure
     if (!error.response) {
       const wrappedError = new Error(error.message || 'Network error');
       wrappedError.response = { data: { error: error.message } };
       throw wrappedError;
     }
-    
+
     throw error;
   }
 };
@@ -129,7 +133,7 @@ export const restaurantAPI = {
     const formData = new FormData();
     formData.append('logo', logoFile);
     formData.append('restaurant_id', restaurantId);
-    
+
     return apiRequest('/restaurant/logo/upload', {
       method: 'POST',
       body: formData,
@@ -153,9 +157,9 @@ export const restaurantAPI = {
   getBackup: () => apiRequest('/restaurant/backup'),
 
   cleanup(daysOld = 90) {
-    return apiRequest('/restaurant/cleanup', {
+    return apiRequest('/restaurant/maintenance/cleanup', {
       method: 'POST',
-      body: JSON.stringify({ days: daysOld })
+      body: JSON.stringify({ days_old: daysOld })
     });
   },
   
@@ -240,7 +244,7 @@ export const dishAPI = {
     const formData = new FormData();
     formData.append('dish_id', dishId);
     formData.append('image', imageFile);
-    
+
     return apiRequest('/dish/image/upload', {
       method: 'POST',
       body: formData,
@@ -295,10 +299,32 @@ export const orderAPI = {
 
   getById: (orderId) => apiRequest(`/order/${orderId}`),
 
-  create: (orderData) =>
+  create: (orderData, sessionToken) =>
     apiRequest('/order/add', {
       method: 'POST',
       body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  addItem: (orderData, sessionToken) =>
+    apiRequest('/order/add_item', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  removeItem: (orderData, sessionToken) =>
+    apiRequest('/order/remove_item', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  updateItemQuantity: (orderData, sessionToken) =>
+    apiRequest('/order/update_item_quantity', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
     }),
 
   updateStatus: (orderId, status) =>
@@ -326,12 +352,26 @@ export const orderAPI = {
   getQueue: () => apiRequest('/order/orders/queue'),
 
   // Client management
-  addInternalClient: (tableNumber) =>
+  createInternalClient: (tableNumber, menuId) =>
     apiRequest('/order/clients/internal/add', {
       method: 'POST',
-      body: JSON.stringify({ table_number: tableNumber }),
+      body: JSON.stringify({ table_number: tableNumber, menu_id: menuId }),
     }),
 
+  // Alias for backward compatibility
+  addInternalClient: (tableNumber, menuId) =>
+    apiRequest('/order/clients/internal/add', {
+      method: 'POST',
+      body: JSON.stringify({ table_number: tableNumber, menu_id: menuId }),
+    }),
+
+  createExternalClient: (clientData) =>
+    apiRequest('/order/clients/external/add', {
+      method: 'POST',
+      body: JSON.stringify(clientData),
+    }),
+
+  // Alias for backward compatibility
   addExternalClient: (clientData) =>
     apiRequest('/order/clients/external/add', {
       method: 'POST',

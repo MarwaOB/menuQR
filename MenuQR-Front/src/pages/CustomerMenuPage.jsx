@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FaShoppingCart, FaWifi, FaCheck, FaTimes, FaUtensils, FaTruck, FaServer, FaGlobe } from 'react-icons/fa';
-import { menuAPI } from '../utils/api';
+import { menuAPI, orderAPI } from '../utils/api';
 import DishCard from '../components/UI/DishCard';
 import config from '../config';
 import CategoryFilterBar from '../components/UI/CategoryFilterBar';
@@ -273,6 +273,11 @@ const CustomerMenuPage = ({ id = 'current' }) => {
 
   const placeOrderLocal = async () => {
     try {
+      const menuId = menuData?.id;
+      if (!menuId) {
+        throw new Error('Current menu is unavailable');
+      }
+
       // Step 1: Create internal client first
       const baseUrl = getBaseUrl();
       const clientEndpoint = `${baseUrl}/api/order/clients/internal/add`;
@@ -280,7 +285,8 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       
       // Create client request body
       const clientRequestBody = {
-        table_number: parseInt(tableNumber)
+        table_number: parseInt(tableNumber),
+        menu_id: menuId
       };
       
       console.log('Creating client with data:', clientRequestBody);
@@ -308,10 +314,13 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       
       const clientData = await clientResponse.json();
       console.log('Client created successfully:', clientData);
+      if (!clientData.client_id || !clientData.session_token) {
+        throw new Error('Invalid customer session received from server');
+      }
 
       // Step 2: Create order with the client_id
       const orderData = {
-        menu_id: menuData?.id || 1,
+        menu_id: menuId,
         client_id: clientData.client_id,
         client_type: 'internal',
         dishes: cart.map(item => ({
@@ -326,7 +335,8 @@ const CustomerMenuPage = ({ id = 'current' }) => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Accept': 'application/json'
+          'Accept': 'application/json',
+          Authorization: `Bearer ${clientData.session_token}`,
         },
         body: JSON.stringify(orderData)
       });
@@ -385,7 +395,10 @@ const CustomerMenuPage = ({ id = 'current' }) => {
   const placeOrderOnline = async () => {
     // Online server - use direct fetch calls
     let clientResult;
-    const menuId = id === 'current' || !id ? (menuData?.id || 1) : id;
+    const menuId = id === 'current' || !id ? menuData?.id : id;
+    if (!menuId) {
+      throw new Error('Current menu is unavailable');
+    }
     
     if (clientType === 'dine-in') {
       // Direct fetch for internal client
@@ -394,7 +407,7 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       const response = await fetch(`${baseUrl}/order/clients/internal/add`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ table_number: parseInt(tableNumber) })
+        body: JSON.stringify({ table_number: parseInt(tableNumber), menu_id: menuId })
       });
       
       if (!response.ok) {
@@ -411,6 +424,7 @@ const CustomerMenuPage = ({ id = 'current' }) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          menu_id: menuId,
           address: deliveryAddress,
           phone_number: phoneNumber
         })
@@ -422,6 +436,9 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       }
       
       clientResult = await response.json();
+    }
+    if (!clientResult?.client_id || !clientResult?.session_token) {
+      throw new Error('Invalid customer session received from server');
     }
     
     const orderData = {
@@ -436,7 +453,7 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       ...(clientType === 'delivery' && { delivery_address: deliveryAddress })
     };
 
-    await orderAPI.create(orderData);
+    await orderAPI.create(orderData, clientResult.session_token);
     setOrderStatus('success');
     clearOrderForm();
     setTimeout(() => setOrderStatus(null), 3000);
