@@ -228,6 +228,10 @@ const CustomerMenuPage = ({ id = 'current' }) => {
 
     try {
       setOrderStatus('loading');
+      const menuId = menuData?.id;
+      if (!menuId) {
+        throw new Error('Current menu is unavailable');
+      }
       
       // First, get or create a client for this table
       console.log('Creating client for table:', tableNumber);
@@ -237,7 +241,8 @@ const CustomerMenuPage = ({ id = 'current' }) => {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          table_number: parseInt(tableNumber)
+          table_number: parseInt(tableNumber),
+          menu_id: menuId
         })
       });
 
@@ -250,13 +255,13 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       const clientData = await clientResponse.json();
       console.log('Client created:', clientData);
       
-      if (!clientData.client_id) {
-        throw new Error('Invalid client data received from server');
+      if (!clientData.client_id || !clientData.session_token) {
+        throw new Error('Invalid customer session received from server');
       }
       
       // Prepare order data according to backend expectations
       const orderData = {
-        menu_id: menuData?.id || 1,
+        menu_id: menuId,
         client_id: clientData.client_id,
         client_type: 'internal',
         table_number: parseInt(tableNumber), // Add table_number to the order data
@@ -273,6 +278,7 @@ const CustomerMenuPage = ({ id = 'current' }) => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${clientData.session_token}`,
         },
         body: JSON.stringify(orderData)
       });

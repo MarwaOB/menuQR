@@ -44,49 +44,28 @@ class SyncService {
         throw new Error('table_number is required');
       }
       
-      // Create a new client for the table in the deployed database
-      let deployedClientId;
-      try {
-        console.log('Creating new client for table', order.table_number);
-        const deployedClientResponse = await fetch('https://menuqr-i2a0.onrender.com/api/order/clients/internal/add', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            table_number: order.table_number
-          })
-        });
-        
-        if (deployedClientResponse.ok) {
-          const deployedClientData = await deployedClientResponse.json();
-          deployedClientId = deployedClientData.client_id || deployedClientData.id;
-          console.log('Created client in deployed database with ID:', deployedClientId);
-        } else {
-          const error = await deployedClientResponse.json().catch(() => ({}));
-          console.warn('Failed to create client in deployed database:', error);
-          // Continue with local client ID if available
-          if (order.client_id) {
-            deployedClientId = order.client_id;
-            console.log('Using local client ID as fallback:', deployedClientId);
-          } else {
-            throw new Error('Failed to create client and no fallback available');
-          }
-        }
-      } catch (error) {
-        console.error('Error handling client in deployed database:', error);
-        if (order.client_id) {
-          deployedClientId = order.client_id;
-          console.log('Using local client ID after error:', deployedClientId);
-        } else {
-          throw new Error('Failed to handle client in deployed database: ' + error.message);
-        }
+      const deployedClientResponse = await fetch('https://menuqr-i2a0.onrender.com/api/order/clients/internal/add', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          table_number: order.table_number,
+          menu_id: order.menu_id
+        })
+      });
+      if (!deployedClientResponse.ok) {
+        throw new Error('Failed to create a customer session for the deployed menu');
+      }
+      const deployedClientData = await deployedClientResponse.json();
+      if (!deployedClientData.client_id || !deployedClientData.session_token) {
+        throw new Error('Deployed backend returned an invalid customer session');
       }
       
       // Use the menu_id from the order data
       const orderData = {
         menu_id: order.menu_id, // Use the menu_id from the order
-        client_id: deployedClientId, // Use the client ID from the deployed database
+        client_id: deployedClientData.client_id,
         client_type: 'internal',
         table_number: order.table_number,
         dishes: (order.dishes || []).map(dish => ({
@@ -102,7 +81,7 @@ class SyncService {
           this.notifyListeners('syncing', { orderId: order.localOrderId, attempt: attempt + 1 });
           
           // Use the sync API to send to deployed backend
-          const response = await syncOrderAPI.create(orderData);
+          const response = await syncOrderAPI.create(orderData, deployedClientData.session_token);
           
           // If we get here, the sync was successful
           console.log(`Order ${order.localOrderId} synced successfully to deployed backend`);

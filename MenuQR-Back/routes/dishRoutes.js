@@ -17,7 +17,7 @@ if (!fs.existsSync(uploadsDir)) {
 // ======================
 
 // Search dishes across all menus of the restaurant
-router.get('/search', async (req, res) => {
+router.get('/search', authenticateToken, async (req, res) => {
   console.log('GET /api/dish/search - Request received');
   
   const { query, section_id, min_price, max_price } = req.query;
@@ -26,11 +26,11 @@ router.get('/search', async (req, res) => {
     let sql = `
       SELECT d.*, s.name as section_name, m.name as menu_name, m.date as menu_date
       FROM Dish d
-      JOIN Section s ON d.section_id = s.id
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = $1
       JOIN Menu m ON d.menu_id = m.id
-      WHERE 1=1
+      WHERE m.restaurant_id = $1
     `;
-    const params = [];
+    const params = [req.user.restaurant_id];
 
     if (query) {
       sql += ' AND (d.name ILIKE $' + (params.length + 1) + ' OR d.description ILIKE $' + (params.length + 2) + ')';
@@ -59,7 +59,7 @@ router.get('/search', async (req, res) => {
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/dish/search:', err);
-    res.status(500).json({ error: 'Failed to search dishes', details: err.message });
+    res.status(500).json({ error: 'Failed to search dishes' });
   }
 });
 
@@ -79,8 +79,16 @@ router.post('/add', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5) RETURNING id';
-    const result = await db.query(sql, [name, description, price, section_id, menu_id]);
+    const sql = `
+      INSERT INTO Dish (name, description, price, section_id, menu_id)
+      SELECT $1, $2, $3, s.id, m.id
+      FROM Menu m
+      JOIN Section s ON s.id = $4
+      WHERE m.id = $5 AND m.restaurant_id = $6 AND s.restaurant_id = $6
+      RETURNING id
+    `;
+    const result = await db.query(sql, [name, description, price, section_id, menu_id, req.user.restaurant_id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Menu or section not found' });
     
     res.status(201).json({ 
       message: 'Dish created successfully', 
@@ -88,12 +96,12 @@ router.post('/add', authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/dish/add:', err);
-    res.status(500).json({ error: 'Failed to create dish', details: err.message });
+    res.status(500).json({ error: 'Failed to create dish' });
   }
 });
 
 // Get dishes by menu
-router.get('/menus/:menu_id/dishes', async (req, res) => {
+router.get('/menus/:menu_id/dishes', authenticateToken, async (req, res) => {
   console.log('GET /api/dish/:menu_id/dishes - Request received');
   
   const { menu_id } = req.params;
@@ -102,21 +110,22 @@ router.get('/menus/:menu_id/dishes', async (req, res) => {
     const sql = `
       SELECT d.*, s.name as section_name 
       FROM Dish d 
-      JOIN Section s ON d.section_id = s.id 
-      WHERE d.menu_id = ? 
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = $2
+      JOIN Menu m ON m.id = d.menu_id
+      WHERE d.menu_id = $1 AND m.restaurant_id = $2
       ORDER BY s.name, d.name
     `;
-    const [rows] = await db.query(sql, [menu_id]);
+    const { rows } = await db.query(sql, [menu_id, req.user.restaurant_id]);
     
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/dish/:menu_id/dishes:', err);
-    res.status(500).json({ error: 'Failed to fetch dishes', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch dishes' });
   }
 });
 
 // Get specific dish
-router.get('/:dish_id', async (req, res) => {
+router.get('/:dish_id', authenticateToken, async (req, res) => {
   console.log('GET /api/dish/:dish_id - Request received');
   
   const { dish_id } = req.params;
@@ -125,10 +134,11 @@ router.get('/:dish_id', async (req, res) => {
     const sql = `
       SELECT d.*, s.name as section_name 
       FROM Dish d 
-      JOIN Section s ON d.section_id = s.id 
-      WHERE d.id = ?
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = $2
+      JOIN Menu m ON m.id = d.menu_id
+      WHERE d.id = $1 AND m.restaurant_id = $2
     `;
-    const [rows] = await db.query(sql, [dish_id]);
+    const { rows } = await db.query(sql, [dish_id, req.user.restaurant_id]);
     
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Dish not found' });
@@ -137,7 +147,7 @@ router.get('/:dish_id', async (req, res) => {
     res.status(200).json(rows[0]);
   } catch (err) {
     console.error('Error in GET /api/dish/:dish_id:', err);
-    res.status(500).json({ error: 'Failed to fetch dish', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch dish' });
   }
 });
 
@@ -153,13 +163,23 @@ router.post('/modify', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'UPDATE Dish SET name=?, description=?, price=?, section_id=? WHERE id=?';
-    await db.query(sql, [name, description, price, section_id, dish_id]);
+    const sql = `
+      UPDATE Dish d
+      SET name = $1, description = $2, price = $3, section_id = $4
+      WHERE d.id = $5
+        AND EXISTS (
+          SELECT 1 FROM Menu m JOIN Section s ON s.id = $4
+          WHERE m.id = d.menu_id AND m.restaurant_id = $6 AND s.restaurant_id = $6
+        )
+      RETURNING d.id
+    `;
+    const result = await db.query(sql, [name, description, price, section_id, dish_id, req.user.restaurant_id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Dish or section not found' });
     
     res.status(200).json({ message: 'Dish updated successfully' });
   } catch (err) {
     console.error('Error in POST /api/dish/modify:', err);
-    res.status(500).json({ error: 'Failed to update dish', details: err.message });
+    res.status(500).json({ error: 'Failed to update dish' });
   }
 });
 
@@ -176,7 +196,13 @@ router.post('/delete', authenticateToken, async (req, res) => {
 
   try {
     // Delete associated images first
-    const [images] = await db.query('SELECT * FROM DishImage WHERE dish_id = ?', [dish_id]);
+    const { rows: ownedDishes } = await db.query(
+      `SELECT d.id FROM Dish d JOIN Menu m ON m.id = d.menu_id
+       WHERE d.id = $1 AND m.restaurant_id = $2`,
+      [dish_id, req.user.restaurant_id]
+    );
+    if (ownedDishes.length === 0) return res.status(404).json({ error: 'Dish not found' });
+    const { rows: images } = await db.query('SELECT * FROM DishImage WHERE dish_id = $1', [dish_id]);
     const cloudinary = req.app.get('cloudinary');
     
     for (const image of images) {
@@ -191,13 +217,16 @@ router.post('/delete', authenticateToken, async (req, res) => {
 
     }
 
-    const sql = 'DELETE FROM Dish WHERE id=?';
-    await db.query(sql, [dish_id]);
+    await db.query(
+      `DELETE FROM Dish WHERE id = $1 AND menu_id IN
+       (SELECT id FROM Menu WHERE restaurant_id = $2)`,
+      [dish_id, req.user.restaurant_id]
+    );
     
     res.status(200).json({ message: 'Dish deleted successfully' });
   } catch (err) {
     console.error('Error in POST /api/dish/delete:', err);
-    res.status(500).json({ error: 'Failed to delete dish', details: err.message });
+    res.status(500).json({ error: 'Failed to delete dish' });
   }
 });
 
@@ -206,7 +235,7 @@ router.post('/image/upload', authenticateToken, (req, res, next) => {
   const upload = req.app.get('upload');
   upload.single('image')(req, res, function (err) {
     if (err) {
-      return res.status(400).json({ error: 'Image upload failed', details: err.message });
+      return res.status(400).json({ error: 'Image upload failed' });
     }
     next();
   });
@@ -222,7 +251,11 @@ router.post('/image/upload', authenticateToken, (req, res, next) => {
 
   try {
     // Check if dish exists first
-    const dishResult = await db.query('SELECT id FROM Dish WHERE id = $1', [dish_id]);
+    const dishResult = await db.query(
+      `SELECT d.id FROM Dish d JOIN Menu m ON m.id = d.menu_id
+       WHERE d.id = $1 AND m.restaurant_id = $2`,
+      [dish_id, req.user.restaurant_id]
+    );
     if (dishResult.rows.length === 0) {
       return res.status(404).json({ error: 'Dish not found' });
     }
@@ -267,24 +300,30 @@ router.post('/image/upload', authenticateToken, (req, res, next) => {
 
   } catch (err) {
     console.error('Error in POST /api/dish/image/upload:', err);
-    res.status(500).json({ error: 'Failed to upload dish image', details: err.message });
+    res.status(500).json({ error: 'Failed to upload dish image' });
   }
 });
 
 // Get dish images
-router.get('/:dish_id/images', async (req, res) => {
+router.get('/:dish_id/images', authenticateToken, async (req, res) => {
   console.log('GET /api/dish/:dish_id/images - Request received');
   
   const { dish_id } = req.params;
   
   try {
-    const sql = 'SELECT image_url FROM DishImage WHERE dish_id = $1';
-    const { rows } = await db.query(sql, [dish_id]);
+    const sql = `
+      SELECT di.image_url
+      FROM DishImage di
+      JOIN Dish d ON d.id = di.dish_id
+      JOIN Menu m ON m.id = d.menu_id
+      WHERE d.id = $1 AND m.restaurant_id = $2
+    `;
+    const { rows } = await db.query(sql, [dish_id, req.user.restaurant_id]);
     
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/dish/:dish_id/images:', err);
-    res.status(500).json({ error: 'Failed to fetch dish images', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch dish images' });
   }
 });
 
@@ -302,7 +341,13 @@ router.post('/image/remove', authenticateToken, async (req, res) => {
 
   try {
     // Get image info from DB
-    const [rows] = await db.query('SELECT * FROM DishImage WHERE dish_id = ? AND image_url = ?', [dish_id, image_url]);
+    const { rows } = await db.query(
+      `SELECT di.* FROM DishImage di
+       JOIN Dish d ON d.id = di.dish_id
+       JOIN Menu m ON m.id = d.menu_id
+       WHERE d.id = $1 AND di.image_url = $2 AND m.restaurant_id = $3`,
+      [dish_id, image_url, req.user.restaurant_id]
+    );
     
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Image not found' });
@@ -323,12 +368,19 @@ if (localPath && fs.existsSync(localPath)) {
 
 
     // Delete from DB
-    await db.query('DELETE FROM DishImage WHERE dish_id = ? AND image_url = ?', [dish_id, image_url]);
+    await db.query(
+      `DELETE FROM DishImage WHERE dish_id = $1 AND image_url = $2
+       AND EXISTS (
+         SELECT 1 FROM Dish d JOIN Menu m ON m.id = d.menu_id
+         WHERE d.id = DishImage.dish_id AND m.restaurant_id = $3
+       )`,
+      [dish_id, image_url, req.user.restaurant_id]
+    );
     
     res.status(200).json({ message: 'Dish image removed successfully' });
   } catch (err) {
 console.error('Error in POST /api/dish/image/remove:', err.stack || err);
-    res.status(500).json({ error: 'Failed to remove dish image', details: err.message });
+    res.status(500).json({ error: 'Failed to remove dish image' });
   }
 });
 
@@ -350,27 +402,38 @@ router.post('/bulk_add', authenticateToken, async (req, res) => {
   }
 
   try {
-    await db.query('START TRANSACTION');
-
-    for (const dish of dishes) {
-      const { name, description, price, section_id } = dish;
-      if (!name || !section_id) {
-        throw new Error('Each dish must have name and section_id');
-      }
-      
-      await db.query(
-        'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES (?, ?, ?, ?, ?)',
-        [name, description, price, section_id, menu_id]
+    await db.withTransaction(async (client) => {
+      const { rows: menus } = await client.query(
+        'SELECT id FROM Menu WHERE id = $1 AND restaurant_id = $2',
+        [menu_id, req.user.restaurant_id]
       );
-    }
+      if (menus.length === 0) throw Object.assign(new Error('Menu not found'), { code: 'NOT_FOUND' });
 
-    await db.query('COMMIT');
-    
+      for (const dish of dishes) {
+        const { name, description, price, section_id } = dish;
+        if (!name || !section_id) {
+          throw new Error('Each dish must have name and section_id');
+        }
+
+        const insertedDish = await client.query(
+          `INSERT INTO Dish (name, description, price, section_id, menu_id)
+           SELECT $1, $2, $3, s.id, m.id
+           FROM Section s JOIN Menu m ON m.id = $5
+           WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6`,
+          [name, description, price, section_id, menu_id, req.user.restaurant_id]
+        );
+        if (insertedDish.rowCount === 0) {
+          throw Object.assign(new Error('Invalid section'), { code: 'INVALID_SECTION' });
+        }
+      }
+    });
+
     res.status(201).json({ message: `${dishes.length} dishes added successfully` });
   } catch (err) {
-    await db.query('ROLLBACK');
     console.error('Error in POST /api/dish/bulk_add:', err);
-    res.status(500).json({ error: 'Failed to bulk add dishes', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Menu not found' });
+    if (err.code === 'INVALID_SECTION') return res.status(400).json({ error: 'Invalid section' });
+    res.status(500).json({ error: 'Failed to bulk add dishes' });
   }
 });
 

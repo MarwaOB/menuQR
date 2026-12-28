@@ -8,6 +8,9 @@ const multer = require('multer');
 
 // Load environment variables
 require('dotenv').config();
+if (!process.env.JWT_SECRET) {
+  throw new Error('JWT_SECRET is required');
+}
 
 // Create logs directory if it doesn't exist
 const logDir = path.join(__dirname, 'logs');
@@ -20,7 +23,7 @@ const logStream = fs.createWriteStream(path.join(logDir, 'app.log'), { flags: 'a
 
 // Logger middleware
 const logger = (req, res, next) => {
-  const logMessage = `[${new Date().toISOString()}] ${req.method} ${req.url} ${JSON.stringify(req.body)}\n`;
+  const logMessage = `[${new Date().toISOString()}] ${req.method} ${req.url}\n`;
   logStream.write(logMessage);
   console.log(logMessage.trim());
   next();
@@ -57,19 +60,6 @@ app.use(express.urlencoded({ extended: true }));
 // Parse JSON bodies
 app.use(express.json());
 
-// Error handling middleware
-app.use((err, req, res, next) => {
-  const errorMessage = `[${new Date().toISOString()}] ERROR: ${err.stack}\n`;
-  logStream.write(errorMessage);
-  console.error(errorMessage.trim());
-  
-  res.status(500).json({
-    error: 'Internal Server Error',
-    message: err.message,
-    stack: process.env.NODE_ENV === 'development' ? err.stack : {}
-  });
-});
-
 // Cloudinary configuration
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -96,12 +86,6 @@ app.get('/', (req, res) => {
   res.send('Hello from Express!');
 });
 
-// running the server 
-const host = '0.0.0.0';
-app.listen(process.env.PORT, host, () => {
-  console.log(`Server is running on http://${host}:${process.env.PORT} (accessible from your network at http://192.168.1.105:${process.env.PORT})`);  
-})
-
 // Route imports
 const menuRoutes = require('./routes/menuRoutes');
 app.use('/api/menu', menuRoutes); 
@@ -127,19 +111,18 @@ app.use('/api/auth', authRoutes);
 
 
 
-// Global error handler
-
-// Enhanced global error handler
+// Global error handler (registered after all routes).
 app.use((err, req, res, next) => {
-  console.error('Global error handler:', err);
-  if (err && err.stack) {
-    console.error('Stack trace:', err.stack);
-  }
-  res.status(500).json({ 
-    error: 'Internal server error',
-    details: process.env.NODE_ENV === 'development' ? err.message : undefined,
-    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined
-  });
+  const errorMessage = `[${new Date().toISOString()}] ERROR: ${err.stack || err}\n`;
+  logStream.write(errorMessage);
+  console.error(errorMessage.trim());
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+// Start listening only after middleware, routes, and error handlers are ready.
+const host = '0.0.0.0';
+app.listen(process.env.PORT, host, () => {
+  console.log(`Server is running on http://${host}:${process.env.PORT} (accessible from your network at http://192.168.1.105:${process.env.PORT})`);
 });
 
 // Catch uncaught exceptions and log them

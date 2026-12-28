@@ -16,7 +16,7 @@ const createHeaders = (additionalHeaders = {}, isFormData = false) => {
 
   // Get auth token from localStorage
   const token = localStorage.getItem('authToken');
-  if (token) {
+  if (token && !headers.Authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
 
@@ -29,8 +29,8 @@ const syncApiRequest = async (endpoint, options = {}) => {
   const isFormData = options.body instanceof FormData;
   
   const config = {
-    headers: createHeaders(options.headers, isFormData),
     ...options,
+    headers: createHeaders(options.headers, isFormData),
   };
 
   try {
@@ -87,7 +87,7 @@ const syncApiRequest = async (endpoint, options = {}) => {
 
 // Order Sync API
 export const syncOrderAPI = {
-  create: async (orderData) => {
+  create: async (orderData, sessionToken) => {
     console.log('Sending order to sync API:', orderData);
     const headers = {
       'Content-Type': 'application/json',
@@ -95,9 +95,8 @@ export const syncOrderAPI = {
     };
     
     // Get auth token if available
-    const token = localStorage.getItem('authToken');
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+    if (sessionToken) {
+      headers.Authorization = `Bearer ${sessionToken}`;
     }
     
     return syncApiRequest('/order/add', {
