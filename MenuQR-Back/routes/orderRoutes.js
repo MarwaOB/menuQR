@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
-const { authenticateToken } = require('../middleware/auth');
+const { authenticateToken, authenticateClient } = require('../middleware/auth');
 const streamifier = require('streamifier');
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +14,28 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
+const getCustomerOrder = async (client, orderId, customer) => {
+  const clientColumn = customer.client_type === 'internal' ? 'internal_client_id' : 'external_client_id';
+  const { rows } = await client.query(
+    `SELECT id, menu_id FROM OrderTable
+     WHERE id = $1 AND restaurant_id = $2 AND ${clientColumn} = $3`,
+    [orderId, customer.restaurant_id, customer.client_id]
+  );
+  return rows[0] || null;
+};
+
+const customerDishBelongsToMenu = async (client, dishId, menuId, restaurantId) => {
+  const { rows } = await client.query(
+    `SELECT d.id FROM Dish d
+     JOIN Menu m ON m.id = d.menu_id
+     JOIN Section s ON s.id = d.section_id
+     WHERE d.id = $1 AND d.menu_id = $2
+       AND m.restaurant_id = $3 AND s.restaurant_id = $3`,
+    [dishId, menuId, restaurantId]
+  );
+  return rows.length > 0;
+};
+
 
 
 
@@ -24,112 +46,88 @@ if (!fs.existsSync(uploadsDir)) {
 // Add internal client (table)
 // Add internal client (table)
 router.post('/clients/internal/add', async (req, res) => {
-  console.log('=== START: /api/order/clients/internal/add ===');
-  console.log('1. Request received at:', new Date().toISOString());
-  console.log('2. Request method:', req.method);
-  console.log('3. Request URL:', req.originalUrl);
-  console.log('4. Request headers:', JSON.stringify(req.headers, null, 2));
-  console.log('5. Request body:', req.body);
-
   try {
-    const { table_number } = req.body;
+    const { table_number, menu_id } = req.body;
 
-    if (!table_number && table_number !== 0) {
-      console.error('Error: Missing table_number in request');
-      return res.status(400).json({ error: 'table_number is required' });
+    if ((!table_number && table_number !== 0) || !menu_id) {
+      return res.status(400).json({ error: 'table_number and menu_id are required' });
     }
 
-    console.log('Processing table number:', table_number);
-
-    // Generate session token
-    const session_token = jwt.sign(
-      { table_number, type: 'internal' },
-      process.env.JWT_SECRET || 'your-secret-key',
-      { expiresIn: '12h' }
+    const { rows: menus } = await db.query(
+      'SELECT restaurant_id FROM Menu WHERE id = $1 AND restaurant_id IS NOT NULL',
+      [menu_id]
     );
+    if (menus.length === 0) return res.status(404).json({ error: 'Menu not found' });
 
-    // Insert into database
-    const { rows: [result] } = await db.query(
-      'INSERT INTO InternalClient (table_number, session_token) VALUES ($1, $2) RETURNING id',
-      [table_number, session_token]
-    );
-
-    console.log('Client created with ID:', result.id);
+    const { client_id, session_token } = await db.withTransaction(async (client) => {
+      const { rows: [result] } = await client.query(
+        'INSERT INTO InternalClient (table_number, restaurant_id) VALUES ($1, $2) RETURNING id',
+        [table_number, menus[0].restaurant_id]
+      );
+      const token = jwt.sign(
+        { client_id: result.id, client_type: 'internal', restaurant_id: menus[0].restaurant_id },
+        process.env.JWT_SECRET,
+        { expiresIn: '12h' }
+      );
+      await client.query('UPDATE InternalClient SET session_token = $1 WHERE id = $2', [token, result.id]);
+      return { client_id: result.id, session_token: token };
+    });
 
     return res.status(201).json({
-      client_id: result.id,
+      client_id,
       table_number,
       session_token,
       client_type: 'internal'
     });
-
   } catch (error) {
-    console.error('Error in request processing:', error);
-
-    // Handle duplicate table number error
-    if (error.code === '23505') { // Unique violation
-      return res.status(409).json({
-        error: 'Table is already occupied',
-        details: 'This table number is already in use by another client'
-      });
+    console.error('Error creating internal client:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({ error: 'Table is already occupied' });
     }
-
-    return res.status(500).json({
-      error: 'Internal server error',
-      details: error.message
-    });
+    return res.status(500).json({ error: 'Failed to create internal client' });
   }
 });
 
 // Add external client
 router.post('/clients/external/add', async (req, res) => {
-  console.log('=== START: /api/order/clients/external/add ===');
-  console.log('1. Request received at:', new Date().toISOString());
-  console.log('2. Request body:', req.body);
+  const { address, phone_number, menu_id } = req.body;
 
-  const { address, phone_number } = req.body;
-
-  if (!address) {
-    console.error('Error: Address is required');
-    return res.status(400).json({ error: 'Address is required' });
+  if (!address || !menu_id) {
+    return res.status(400).json({ error: 'Address and menu_id are required' });
   }
 
   try {
-    // Generate session token
-    const session_token = jwt.sign(
-      { address, type: 'external' },
-      process.env.JWT_SECRET || 'your-secret-key',
-      { expiresIn: '24h' }
+    const { rows: menus } = await db.query(
+      'SELECT restaurant_id FROM Menu WHERE id = $1 AND restaurant_id IS NOT NULL',
+      [menu_id]
     );
+    if (menus.length === 0) return res.status(404).json({ error: 'Menu not found' });
 
-    // Insert into database using PostgreSQL parameterized queries
-    const { rows: [result] } = await db.query(
-      'INSERT INTO ExternalClient (address, phone_number, session_token) VALUES ($1, $2, $3) RETURNING id',
-      [address, phone_number, session_token]
-    );
-
-    console.log('External client created with ID:', result.id);
+    const { client_id, session_token } = await db.withTransaction(async (client) => {
+      const { rows: [result] } = await client.query(
+        'INSERT INTO ExternalClient (address, phone_number, restaurant_id) VALUES ($1, $2, $3) RETURNING id',
+        [address, phone_number, menus[0].restaurant_id]
+      );
+      const token = jwt.sign(
+        { client_id: result.id, client_type: 'external', restaurant_id: menus[0].restaurant_id },
+        process.env.JWT_SECRET,
+        { expiresIn: '24h' }
+      );
+      await client.query('UPDATE ExternalClient SET session_token = $1 WHERE id = $2', [token, result.id]);
+      return { client_id: result.id, session_token: token };
+    });
 
     res.status(201).json({
       message: 'External client created successfully',
-      client_id: result.id,
+      client_id,
       session_token
     });
   } catch (err) {
     console.error('Error in POST /api/order/clients/external/add:', err);
-
-    // Handle duplicate address error
-    if (err.code === '23505') { // Unique violation
-      return res.status(409).json({
-        error: 'Address already exists',
-        details: 'This address is already registered as an external client'
-      });
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Address already exists' });
     }
-
-    res.status(500).json({
-      error: 'Failed to create external client',
-      details: err.message
-    });
+    res.status(500).json({ error: 'Failed to create external client' });
   }
 });
 
@@ -138,13 +136,15 @@ router.get('/clients/internal', authenticateToken, async (req, res) => {
   console.log('GET /api/order/clients/internal - Request received');
 
   try {
-    const sql = 'SELECT * FROM InternalClient ORDER BY table_number';
-    const { rows: clients } = await db.query(sql);
+    const { rows: clients } = await db.query(
+      'SELECT id, table_number, restaurant_id, created_at FROM InternalClient WHERE restaurant_id = $1 ORDER BY table_number',
+      [req.user.restaurant_id]
+    );
 
     res.status(200).json(clients);
   } catch (err) {
     console.error('Error in GET /api/order/clients/internal:', err);
-    res.status(500).json({ error: 'Failed to fetch internal clients', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch internal clients' });
   }
 });
 
@@ -153,13 +153,15 @@ router.get('/clients/external', authenticateToken, async (req, res) => {
   console.log('GET /api/order/clients/external - Request received');
 
   try {
-    const sql = 'SELECT * FROM ExternalClient ORDER BY created_at DESC';
-    const { rows: clients } = await db.query(sql);
+    const { rows: clients } = await db.query(
+      'SELECT id, address, phone_number, restaurant_id, created_at FROM ExternalClient WHERE restaurant_id = $1 ORDER BY created_at DESC',
+      [req.user.restaurant_id]
+    );
 
     res.status(200).json(clients);
   } catch (err) {
     console.error('Error in GET /api/order/clients/external:', err);
-    res.status(500).json({ error: 'Failed to fetch external clients', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch external clients' });
   }
 });
 
@@ -175,13 +177,16 @@ router.post('/clients/internal/delete', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'DELETE FROM InternalClient WHERE id=$1';
-    await db.query(sql, [client_id]);
+    const result = await db.query(
+      'DELETE FROM InternalClient WHERE id = $1 AND restaurant_id = $2',
+      [client_id, req.user.restaurant_id]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Client not found' });
 
     res.status(200).json({ message: 'Internal client deleted successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/clients/internal/delete:', err);
-    res.status(500).json({ error: 'Failed to delete internal client', details: err.message });
+    res.status(500).json({ error: 'Failed to delete internal client' });
   }
 });
 
@@ -197,13 +202,16 @@ router.post('/clients/external/delete', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'DELETE FROM ExternalClient WHERE id=$1';
-    await db.query(sql, [client_id]);
+    const result = await db.query(
+      'DELETE FROM ExternalClient WHERE id = $1 AND restaurant_id = $2',
+      [client_id, req.user.restaurant_id]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Client not found' });
 
     res.status(200).json({ message: 'External client deleted successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/clients/external/delete:', err);
-    res.status(500).json({ error: 'Failed to delete external client', details: err.message });
+    res.status(500).json({ error: 'Failed to delete external client' });
   }
 });
 
@@ -211,10 +219,8 @@ router.post('/clients/external/delete', authenticateToken, async (req, res) => {
 // ORDER MANAGEMENT
 // ======================
 
-// Create a new order
-router.post('/add', async (req, res) => {
-  console.log('POST /api/order/add - Request received');
-  console.log('Request body:', req.body);
+// Create a new order for the customer session that owns the client.
+router.post('/add', authenticateClient, async (req, res) => {
 
   const { menu_id, client_id, client_type, dishes } = req.body;
 
@@ -225,57 +231,78 @@ router.post('/add', async (req, res) => {
   if (!['internal', 'external'].includes(client_type)) {
     return res.status(400).json({ error: 'Client type must be internal or external' });
   }
+  if (Number(client_id) !== Number(req.client.client_id) || client_type !== req.client.client_type) {
+    return res.status(403).json({ error: 'Customer session does not match this client' });
+  }
 
-  let client;
   try {
-    // Start transaction
-    client = await db.connect();
-    await client.query('BEGIN');
-
-    // Create order
-    const orderSql = client_type === 'internal'
-      ? 'INSERT INTO ordertable (menu_id, internal_client_id, type, status) VALUES ($1, $2, $3, $4) RETURNING id'
-      : 'INSERT INTO ordertable (menu_id, external_client_id, type, status) VALUES ($1, $2, $3, $4) RETURNING id';
-
-    console.log('Creating order with SQL:', orderSql);
-    console.log('Parameters:', [menu_id, client_id, client_type]);
-
-    const { rows: [result] } = await client.query(orderSql, [menu_id, client_id, client_type, 'pending']);
-    const order_id = result.id;
-    console.log('Order created with ID:', order_id);
-
-    // Add order items
-    console.log('Adding order items:', dishes);
-    for (const [index, dish] of dishes.entries()) {
-      const { dish_id, quantity } = dish;
-      if (!dish_id || !quantity) {
-        throw new Error(`Dish at index ${index} is missing dish_id or quantity`);
+    const order_id = await db.withTransaction(async (client) => {
+      const clientTable = client_type === 'internal' ? 'InternalClient' : 'ExternalClient';
+      const clientColumn = client_type === 'internal' ? 'internal_client_id' : 'external_client_id';
+      const { rows: ownedClients } = await client.query(
+        `SELECT id FROM ${clientTable}
+         WHERE id = $1 AND restaurant_id = $2 AND session_token = $3`,
+        [client_id, req.client.restaurant_id, req.client.session_token]
+      );
+      if (ownedClients.length === 0) {
+        const error = new Error('Client not found');
+        error.code = 'NOT_FOUND';
+        throw error;
       }
 
-      console.log(`Adding dish ${index + 1}/${dishes.length}:`, { dish_id, quantity });
-
-      await client.query(
-        'INSERT INTO orderitem (order_id, dish_id, quantity, special_requests, status) VALUES ($1, $2, $3, $4, $5)',
-        [order_id, dish_id, quantity, '', 'pending']
+      const { rows: menus } = await client.query(
+        'SELECT id FROM Menu WHERE id = $1 AND restaurant_id = $2',
+        [menu_id, req.client.restaurant_id]
       );
-    }
+      if (menus.length === 0) {
+        const error = new Error('Menu not found');
+        error.code = 'NOT_FOUND';
+        throw error;
+      }
 
-    await client.query('COMMIT');
-    client.release();
-    client = null;
+      for (const [index, dish] of dishes.entries()) {
+        if (!dish.dish_id || !Number.isInteger(Number(dish.quantity)) || Number(dish.quantity) < 1) {
+          throw Object.assign(new Error(`Invalid dish at index ${index}`), { code: 'INVALID_DISH' });
+        }
+        const { rows: ownedDishes } = await client.query(
+          `SELECT d.id FROM Dish d
+           JOIN Menu m ON m.id = d.menu_id
+           JOIN Section s ON s.id = d.section_id
+           WHERE d.id = $1 AND d.menu_id = $2
+             AND m.restaurant_id = $3 AND s.restaurant_id = $3`,
+          [dish.dish_id, menu_id, req.client.restaurant_id]
+        );
+        if (ownedDishes.length === 0) {
+          const error = new Error('Dish not found');
+          error.code = 'NOT_FOUND';
+          throw error;
+        }
+      }
+
+      const { rows: [result] } = await client.query(
+        `INSERT INTO OrderTable (restaurant_id, menu_id, ${clientColumn}, type, status)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+        [req.client.restaurant_id, menu_id, client_id, client_type, 'pending']
+      );
+
+      for (const dish of dishes) {
+        await client.query(
+          'INSERT INTO OrderItem (order_id, dish_id, quantity, special_requests, status) VALUES ($1, $2, $3, $4, $5)',
+          [result.id, dish.dish_id, dish.quantity, '', 'pending']
+        );
+      }
+      return result.id;
+    });
 
     res.status(201).json({
       message: 'Order created successfully',
       order_id
     });
   } catch (err) {
-    if (client) {
-      await client.query('ROLLBACK').catch(() => {});
-      client.release();
-      client = null;
-    }
     console.error('Error in POST /api/order/add:', err);
-    res.status(500).json({ error: 'Failed to create order', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Menu, client, or dish not found' });
+    if (err.code === 'INVALID_DISH') return res.status(400).json({ error: 'Dish quantity must be a positive integer' });
+    res.status(500).json({ error: 'Failed to create order' });
   }
 });
 
@@ -296,19 +323,20 @@ router.get('/allOrders', authenticateToken, async (req, res) => {
                ELSE COALESCE(ec.address, 'N/A')
              END as customer_info
       FROM ordertable o
-      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id
-      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id
+      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id AND ic.restaurant_id = o.restaurant_id
+      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id AND ec.restaurant_id = o.restaurant_id
       WHERE 1=1
     `;
-    const params = [];
+    const params = [req.user.restaurant_id];
+    sql += ' AND o.restaurant_id = $1';
 
     if (status) {
-      sql += ' AND o.status = $1';
+      sql += ` AND o.status = $${params.length + 1}`;
       params.push(status);
     }
 
     if (date) {
-      sql += ' AND DATE(o.created_at) = $1';
+      sql += ` AND DATE(o.created_at) = $${params.length + 1}`;
       params.push(date);
     }
 
@@ -319,7 +347,7 @@ router.get('/allOrders', authenticateToken, async (req, res) => {
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/order/allOrders:', err);
-    res.status(500).json({ error: 'Failed to fetch orders', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch orders' });
   }
 });
 
@@ -339,13 +367,16 @@ router.post('/update_status', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'UPDATE ordertable SET status=$1 WHERE id=$2';
-    await db.query(sql, [status, order_id]);
+    const result = await db.query(
+      'UPDATE ordertable SET status=$1 WHERE id=$2 AND restaurant_id=$3',
+      [status, order_id, req.user.restaurant_id]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Order not found' });
 
     res.status(200).json({ message: 'Order status updated successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/update_status:', err);
-    res.status(500).json({ error: 'Failed to update order status', details: err.message });
+    res.status(500).json({ error: 'Failed to update order status' });
   }
 });
 
@@ -361,13 +392,16 @@ router.post('/cancel', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'UPDATE ordertable SET status=$1 WHERE id=$2';
-    await db.query(sql, ['cancelled', order_id]);
+    const result = await db.query(
+      'UPDATE ordertable SET status=$1 WHERE id=$2 AND restaurant_id=$3',
+      ['cancelled', order_id, req.user.restaurant_id]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Order not found' });
 
     res.status(200).json({ message: 'Order cancelled successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/cancel:', err);
-    res.status(500).json({ error: 'Failed to cancel order', details: err.message });
+    res.status(500).json({ error: 'Failed to cancel order' });
   }
 });
 
@@ -382,89 +416,76 @@ router.post('/delete', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'Order ID is required' });
   }
 
-  let client;
   try {
-    // Start a transaction to ensure data consistency
-    client = await db.connect();
-    await client.query('BEGIN');
-
-    try {
-      // First, delete all order items associated with this order
-      await client.query('DELETE FROM orderitem WHERE order_id=$1', [order_id]);
-
-      // Then delete the order itself
-      await client.query('DELETE FROM ordertable WHERE id=$1', [order_id]);
-
-      // Commit the transaction if both operations succeed
-      await client.query('COMMIT');
-      client.release();
-      client = null;
-
-      res.status(200).json({ message: 'Order and associated items deleted successfully' });
-    } catch (err) {
-      // If any error occurs, rollback the transaction
-      if (client) {
-        await client.query('ROLLBACK').catch(() => {});
-        client.release();
-        client = null;
+    await db.withTransaction(async (client) => {
+      const { rows: orders } = await client.query(
+        'SELECT id FROM OrderTable WHERE id = $1 AND restaurant_id = $2 FOR UPDATE',
+        [order_id, req.user.restaurant_id]
+      );
+      if (orders.length === 0) {
+        const error = new Error('Order not found');
+        error.code = 'NOT_FOUND';
+        throw error;
       }
-      throw err; // Re-throw the error to be caught by the outer catch
-    }
+      await client.query('DELETE FROM OrderItem WHERE order_id = $1', [order_id]);
+      await client.query(
+        'DELETE FROM OrderTable WHERE id = $1 AND restaurant_id = $2',
+        [order_id, req.user.restaurant_id]
+      );
+    });
+    res.status(200).json({ message: 'Order and associated items deleted successfully' });
   } catch (err) {
-    if (client) client.release(); // BEGIN itself failed
-
     console.error('Error in POST /api/order/delete:', err);
-
-    // Provide more specific error messages based on the error code
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Order not found' });
     if (err.code === '23503') {
-      res.status(400).json({
-        error: 'Cannot delete order because it is referenced by other records',
-        details: 'Please ensure all related records are deleted first.'
-      });
+      res.status(400).json({ error: 'Cannot delete order because it is referenced by other records' });
     } else {
-      res.status(500).json({
-        error: 'Failed to delete order',
-        details: err.message
-      });
+      res.status(500).json({ error: 'Failed to delete order' });
     }
   }
 });
 
 // Add item to existing order
-router.post('/add_item', async (req, res) => {
-  console.log('POST /api/order/add_item - Request received');
-  console.log('Request body:', req.body);
-
+router.post('/add_item', authenticateClient, async (req, res) => {
   const { order_id, dish_id, quantity } = req.body;
 
-  if (!order_id || !dish_id || !quantity) {
+  if (!order_id || !dish_id || !Number.isInteger(Number(quantity)) || Number(quantity) < 1) {
     return res.status(400).json({ error: 'Order ID, dish ID and quantity are required' });
   }
 
   try {
-    // Check if item already exists in order
-    const { rows: existingItem } = await db.query('SELECT * FROM OrderItem WHERE order_id=$1 AND dish_id=$2', [order_id, dish_id]);
-
-    if (existingItem.length > 0) {
-      // Update quantity
-      await db.query('UPDATE OrderItem SET quantity=quantity+$1 WHERE order_id=$2 AND dish_id=$3', [quantity, order_id, dish_id]);
-    } else {
-      // Add new item
-      await db.query('INSERT INTO OrderItem (order_id, dish_id, quantity) VALUES ($1, $2, $3)', [order_id, dish_id, quantity]);
-    }
-
+    await db.withTransaction(async (client) => {
+      const order = await getCustomerOrder(client, order_id, req.client);
+      if (!order) throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND' });
+      if (!await customerDishBelongsToMenu(client, dish_id, order.menu_id, req.client.restaurant_id)) {
+        throw Object.assign(new Error('Dish not found'), { code: 'NOT_FOUND' });
+      }
+      const { rows: existingItem } = await client.query(
+        'SELECT id FROM OrderItem WHERE order_id = $1 AND dish_id = $2',
+        [order_id, dish_id]
+      );
+      if (existingItem.length > 0) {
+        await client.query(
+          'UPDATE OrderItem SET quantity = quantity + $1 WHERE order_id = $2 AND dish_id = $3',
+          [quantity, order_id, dish_id]
+        );
+      } else {
+        await client.query(
+          'INSERT INTO OrderItem (order_id, dish_id, quantity, status) VALUES ($1, $2, $3, $4)',
+          [order_id, dish_id, quantity, 'pending']
+        );
+      }
+    });
     res.status(200).json({ message: 'Item added to order successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/add_item:', err);
-    res.status(500).json({ error: 'Failed to add item to order', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Order or dish not found' });
+    res.status(500).json({ error: 'Failed to add item to order' });
   }
 });
 
 // Remove item from order
-router.post('/remove_item', async (req, res) => {
-  console.log('POST /api/order/remove_item - Request received');
-  console.log('Request body:', req.body);
-
+router.post('/remove_item', authenticateClient, async (req, res) => {
   const { order_id, dish_id } = req.body;
 
   if (!order_id || !dish_id) {
@@ -472,21 +493,29 @@ router.post('/remove_item', async (req, res) => {
   }
 
   try {
-    const sql = 'DELETE FROM OrderItem WHERE order_id=$1 AND dish_id=$2';
-    await db.query(sql, [order_id, dish_id]);
+    const result = await db.withTransaction(async (client) => {
+      const order = await getCustomerOrder(client, order_id, req.client);
+      if (!order) throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND' });
+      if (!await customerDishBelongsToMenu(client, dish_id, order.menu_id, req.client.restaurant_id)) {
+        throw Object.assign(new Error('Dish not found'), { code: 'NOT_FOUND' });
+      }
+      return client.query(
+        'DELETE FROM OrderItem WHERE order_id = $1 AND dish_id = $2',
+        [order_id, dish_id]
+      );
+    });
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Order item not found' });
 
     res.status(200).json({ message: 'Item removed from order successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/remove_item:', err);
-    res.status(500).json({ error: 'Failed to remove item from order', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Order or dish not found' });
+    res.status(500).json({ error: 'Failed to remove item from order' });
   }
 });
 
 // Update item quantity in order
-router.post('/update_item_quantity', async (req, res) => {
-  console.log('POST /api/order/update_item_quantity - Request received');
-  console.log('Request body:', req.body);
-
+router.post('/update_item_quantity', authenticateClient, async (req, res) => {
   const { order_id, dish_id, quantity } = req.body;
 
   if (!order_id || !dish_id || quantity === undefined) {
@@ -494,18 +523,26 @@ router.post('/update_item_quantity', async (req, res) => {
   }
 
   try {
-    if (quantity <= 0) {
-      // Remove item if quantity is 0 or negative
-      await db.query('DELETE FROM OrderItem WHERE order_id=$1 AND dish_id=$2', [order_id, dish_id]);
-    } else {
-      // Update quantity
-      await db.query('UPDATE OrderItem SET quantity=$1 WHERE order_id=$2 AND dish_id=$3', [quantity, order_id, dish_id]);
-    }
+    const result = await db.withTransaction(async (client) => {
+      const order = await getCustomerOrder(client, order_id, req.client);
+      if (!order) throw Object.assign(new Error('Order not found'), { code: 'NOT_FOUND' });
+      if (!await customerDishBelongsToMenu(client, dish_id, order.menu_id, req.client.restaurant_id)) {
+        throw Object.assign(new Error('Dish not found'), { code: 'NOT_FOUND' });
+      }
+      return quantity <= 0
+        ? client.query('DELETE FROM OrderItem WHERE order_id = $1 AND dish_id = $2', [order_id, dish_id])
+        : client.query(
+          'UPDATE OrderItem SET quantity = $1 WHERE order_id = $2 AND dish_id = $3',
+          [quantity, order_id, dish_id]
+        );
+    });
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Order item not found' });
 
     res.status(200).json({ message: 'Item quantity updated successfully' });
   } catch (err) {
     console.error('Error in POST /api/order/update_item_quantity:', err);
-    res.status(500).json({ error: 'Failed to update item quantity', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Order or dish not found' });
+    res.status(500).json({ error: 'Failed to update item quantity' });
   }
 });
 
@@ -521,12 +558,12 @@ router.get('/:order_id', authenticateToken, async (req, res) => {
       SELECT o.*, m.name as menu_name, m.date as menu_date,
              ic.table_number, ec.address, ec.phone_number
       FROM ordertable o
-      JOIN menu m ON o.menu_id = m.id
-      LEFT JOIN internalclient ic ON o.internal_client_id = ic.id
-      LEFT JOIN externalclient ec ON o.external_client_id = ec.id
-      WHERE o.id = $1
+      JOIN menu m ON o.menu_id = m.id AND m.restaurant_id = o.restaurant_id
+      LEFT JOIN internalclient ic ON o.internal_client_id = ic.id AND ic.restaurant_id = o.restaurant_id
+      LEFT JOIN externalclient ec ON o.external_client_id = ec.id AND ec.restaurant_id = o.restaurant_id
+      WHERE o.id = $1 AND o.restaurant_id = $2
     `;
-    const { rows: orders } = await db.query(orderSql, [order_id]);
+    const { rows: orders } = await db.query(orderSql, [order_id, req.user.restaurant_id]);
 
     if (orders.length === 0) {
       return res.status(404).json({ error: 'Order not found' });
@@ -537,10 +574,12 @@ router.get('/:order_id', authenticateToken, async (req, res) => {
       SELECT oi.*, d.name as dish_name, d.description, d.price, s.name as section_name
       FROM orderitem oi
       JOIN dish d ON oi.dish_id = d.id
-      JOIN section s ON d.section_id = s.id
+      JOIN section s ON d.section_id = s.id AND s.restaurant_id = $2
+      JOIN menu m ON m.id = d.menu_id AND m.restaurant_id = $2
+      JOIN OrderTable o ON o.id = oi.order_id AND o.restaurant_id = $2
       WHERE oi.order_id = $1
     `;
-    const { rows: items } = await db.query(itemsSql, [order_id]);
+    const { rows: items } = await db.query(itemsSql, [order_id, req.user.restaurant_id]);
 
     const orderData = {
       ...orders[0],
@@ -550,7 +589,7 @@ router.get('/:order_id', authenticateToken, async (req, res) => {
     res.status(200).json(orderData);
   } catch (err) {
     console.error('Error in GET /api/order/:order_id:', err);
-    res.status(500).json({ error: 'Failed to fetch order details', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch order details' });
   }
 });
 
@@ -576,17 +615,19 @@ router.get('/tables/status', authenticateToken, async (req, res) => {
       FROM InternalClient ic
       LEFT JOIN OrderTable o ON ic.id = o.internal_client_id
         AND o.type = 'internal'
+        AND o.restaurant_id = $1
         AND o.created_at::date = CURRENT_DATE
+      WHERE ic.restaurant_id = $1
       GROUP BY ic.id, ic.table_number, ic.created_at
       ORDER BY ic.table_number
     `;
 
-    const { rows } = await db.query(sql);
+    const { rows } = await db.query(sql, [req.user.restaurant_id]);
 
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/order/tables/status:', err);
-    res.status(500).json({ error: 'Failed to fetch table status', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch table status' });
   }
 });
 
@@ -602,22 +643,25 @@ router.get('/kitchen/live_orders', authenticateToken, async (req, res) => {
         STRING_AGG(d.name || ' x' || oi.quantity, ', ' ORDER BY d.name) as order_items,
         SUM(d.price * oi.quantity) as total_amount
       FROM OrderTable o
-      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id
-      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id
+      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id AND ic.restaurant_id = o.restaurant_id
+      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id AND ec.restaurant_id = o.restaurant_id
       JOIN OrderItem oi ON o.id = oi.order_id
       JOIN Dish d ON oi.dish_id = d.id
-      WHERE o.status IN ('pending', 'preparing')
+      JOIN Menu m ON m.id = d.menu_id AND m.restaurant_id = o.restaurant_id
+      JOIN Section s ON s.id = d.section_id AND s.restaurant_id = o.restaurant_id
+      WHERE o.restaurant_id = $1
+        AND o.status IN ('pending', 'preparing')
         AND o.created_at::date = CURRENT_DATE
       GROUP BY o.id, ic.table_number, ec.address
       ORDER BY o.created_at ASC
     `;
 
-    const { rows } = await db.query(sql);
+    const { rows } = await db.query(sql, [req.user.restaurant_id]);
 
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/order/kitchen/live_orders:', err);
-    res.status(500).json({ error: 'Failed to fetch live kitchen orders', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch live kitchen orders' });
   }
 });
 
@@ -631,19 +675,20 @@ router.get('/orders/queue', authenticateToken, async (req, res) => {
         o.id, o.status, o.created_at, o.type as client_type,
         ic.table_number, ec.address, ec.phone_number
       FROM OrderTable o
-      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id
-      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id
-      WHERE o.status IN ('pending', 'preparing')
+      LEFT JOIN InternalClient ic ON o.internal_client_id = ic.id AND ic.restaurant_id = o.restaurant_id
+      LEFT JOIN ExternalClient ec ON o.external_client_id = ec.id AND ec.restaurant_id = o.restaurant_id
+      WHERE o.restaurant_id = $1
+        AND o.status IN ('pending', 'preparing')
         AND o.created_at::date = CURRENT_DATE
       ORDER BY o.created_at ASC
     `;
 
-    const { rows } = await db.query(sql);
+    const { rows } = await db.query(sql, [req.user.restaurant_id]);
 
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/order/orders/queue:', err);
-    res.status(500).json({ error: 'Failed to fetch order queue', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch order queue' });
   }
 });
 

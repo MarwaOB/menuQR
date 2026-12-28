@@ -50,16 +50,24 @@ router.post('/register', validateRegistration, async (req, res) => {
 
     // Insert new restaurant with sanitized data
     const sql = 'INSERT INTO Restaurant (name, email, password, phone_number, address, description) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id';
-    const { rows } = await db.query(sql, [
-      sanitizedData.name, 
-      sanitizedData.email, 
-      hashedPassword, 
-      sanitizedData.phone_number, 
-      sanitizedData.address, 
-      sanitizedData.description
-    ]);
-    
-    const restaurantId = rows[0].id;
+    const restaurantId = await db.withTransaction(async (client) => {
+      const { rows } = await client.query(sql, [
+        sanitizedData.name,
+        sanitizedData.email,
+        hashedPassword,
+        sanitizedData.phone_number,
+        sanitizedData.address,
+        sanitizedData.description
+      ]);
+      const id = rows[0].id;
+      for (const sectionName of ['Drinks', 'Starters', 'Main Course', 'Desserts', 'Sides', 'Sauces']) {
+        await client.query(
+          'INSERT INTO Section (name, restaurant_id) VALUES ($1, $2) ON CONFLICT (restaurant_id, name) DO NOTHING',
+          [sectionName, id]
+        );
+      }
+      return id;
+    });
     console.log('Restaurant registered successfully:', restaurantId);
     
     // Send welcome email in the background — a slow or misconfigured SMTP
@@ -75,7 +83,7 @@ router.post('/register', validateRegistration, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/register:', err);
-    res.status(500).json({ error: 'Failed to register restaurant', details: err.message });
+    res.status(500).json({ error: 'Failed to register restaurant' });
   }
 });
 
@@ -104,7 +112,7 @@ router.post('/login', validateLogin, async (req, res) => {
     // Generate JWT token
     const token = jwt.sign(
       { restaurant_id: restaurant.id, email: restaurant.email },
-      process.env.JWT_SECRET || 'your-secret-key',
+      process.env.JWT_SECRET,
       { expiresIn: '24h' }
     );
 
@@ -125,7 +133,7 @@ router.post('/login', validateLogin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/login:', err);
-    res.status(500).json({ error: 'Failed to login', details: err.message });
+    res.status(500).json({ error: 'Failed to login' });
   }
 });
 
@@ -185,7 +193,7 @@ router.post('/forgot-password', validateForgotPassword, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/forgot-password:', err);
-    res.status(500).json({ error: 'Failed to process password reset request', details: err.message });
+    res.status(500).json({ error: 'Failed to process password reset request' });
   }
 });
 
@@ -225,7 +233,7 @@ router.post('/reset-password', validateResetPassword, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/reset-password:', err);
-    res.status(500).json({ error: 'Failed to reset password', details: err.message });
+    res.status(500).json({ error: 'Failed to reset password' });
   }
 });
 
@@ -255,7 +263,7 @@ router.post('/verify-reset-token', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/auth/verify-reset-token:', err);
-    res.status(500).json({ error: 'Failed to verify reset token', details: err.message });
+    res.status(500).json({ error: 'Failed to verify reset token' });
   }
 });
 

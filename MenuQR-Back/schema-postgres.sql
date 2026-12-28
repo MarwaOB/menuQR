@@ -38,12 +38,15 @@ CREATE TABLE IF NOT EXISTS RestaurantLogo (
 CREATE TABLE IF NOT EXISTS Menu (
     id SERIAL PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
-    date DATE NOT NULL
+    date DATE NOT NULL,
+    restaurant_id INTEGER REFERENCES Restaurant(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS Section (
     id SERIAL PRIMARY KEY,
-    name VARCHAR(100) NOT NULL UNIQUE
+    name VARCHAR(100) NOT NULL,
+    restaurant_id INTEGER REFERENCES Restaurant(id) ON DELETE CASCADE,
+    UNIQUE (restaurant_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS Dish (
@@ -70,6 +73,7 @@ CREATE TABLE IF NOT EXISTS InternalClient (
     id SERIAL PRIMARY KEY,
     table_number INTEGER NOT NULL,
     session_token VARCHAR(255) UNIQUE,
+    restaurant_id INTEGER REFERENCES Restaurant(id) ON DELETE CASCADE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -78,6 +82,7 @@ CREATE TABLE IF NOT EXISTS ExternalClient (
     address TEXT NOT NULL,
     phone_number VARCHAR(50),
     session_token VARCHAR(255) UNIQUE,
+    restaurant_id INTEGER REFERENCES Restaurant(id) ON DELETE CASCADE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -89,6 +94,7 @@ CREATE TABLE IF NOT EXISTS OrderTable (
     status VARCHAR(50) NOT NULL,
     type VARCHAR(20) NOT NULL, -- 'internal' or 'external'
     menu_id INTEGER NOT NULL REFERENCES Menu(id) ON DELETE CASCADE,
+    restaurant_id INTEGER REFERENCES Restaurant(id) ON DELETE CASCADE,
     internal_client_id INTEGER REFERENCES InternalClient(id) ON DELETE SET NULL,
     external_client_id INTEGER REFERENCES ExternalClient(id) ON DELETE SET NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -112,19 +118,15 @@ CREATE TABLE IF NOT EXISTS OrderItem (
 CREATE INDEX IF NOT EXISTS idx_order_status ON OrderTable(status);
 CREATE INDEX IF NOT EXISTS idx_order_created_at ON OrderTable(created_at);
 CREATE INDEX IF NOT EXISTS idx_order_item_status ON OrderItem(status);
+CREATE INDEX IF NOT EXISTS idx_menu_restaurant ON Menu(restaurant_id);
+CREATE INDEX IF NOT EXISTS idx_section_restaurant ON Section(restaurant_id);
+CREATE INDEX IF NOT EXISTS idx_internal_client_restaurant ON InternalClient(restaurant_id);
+CREATE INDEX IF NOT EXISTS idx_external_client_restaurant ON ExternalClient(restaurant_id);
+CREATE INDEX IF NOT EXISTS idx_order_restaurant ON OrderTable(restaurant_id);
 
 -- ======================
 -- DEFAULT MENU SECTIONS
 -- ======================
-INSERT INTO Section (name) VALUES
-  ('Drinks'),
-  ('Starters'),
-  ('Main Course'),
-  ('Desserts'),
-  ('Sides'),
-  ('Sauces')
-ON CONFLICT (name) DO NOTHING;
-
 -- ======================
 -- TRIGGERS FOR UPDATED_AT
 -- ======================

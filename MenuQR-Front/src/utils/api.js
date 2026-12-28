@@ -20,7 +20,7 @@ const createHeaders = (additionalHeaders = {}, isFormData = false) => {
   Object.assign(headers, additionalHeaders);
 
   const token = getAuthToken();
-  if (token) {
+  if (token && !headers.Authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
 
@@ -33,8 +33,8 @@ const apiRequest = async (endpoint, options = {}) => {
   const isFormData = options.body instanceof FormData;
   
   const config = {
-    headers: createHeaders(options.headers, isFormData),
     ...options,
+    headers: createHeaders(options.headers, isFormData),
   };
 
   try {
@@ -59,7 +59,7 @@ const apiRequest = async (endpoint, options = {}) => {
       // public pages must not be hard-redirected — that wiped the login error
       // and kicked customers off the menu when a stale token was stored.
       const isAuthEndpoint = endpoint.startsWith('/auth/');
-      const sentToken = Boolean(config.headers.Authorization);
+      const sentToken = Boolean(config.headers.Authorization) && !options.headers?.Authorization;
       if ((response.status === 401 || response.status === 403) && sentToken && !isAuthEndpoint) {
         localStorage.removeItem('authToken');
         window.dispatchEvent(new Event('auth:expired'));
@@ -299,10 +299,32 @@ export const orderAPI = {
 
   getById: (orderId) => apiRequest(`/order/${orderId}`),
 
-  create: (orderData) =>
+  create: (orderData, sessionToken) =>
     apiRequest('/order/add', {
       method: 'POST',
       body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  addItem: (orderData, sessionToken) =>
+    apiRequest('/order/add_item', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  removeItem: (orderData, sessionToken) =>
+    apiRequest('/order/remove_item', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
+    }),
+
+  updateItemQuantity: (orderData, sessionToken) =>
+    apiRequest('/order/update_item_quantity', {
+      method: 'POST',
+      body: JSON.stringify(orderData),
+      headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {},
     }),
 
   updateStatus: (orderId, status) =>
@@ -330,17 +352,17 @@ export const orderAPI = {
   getQueue: () => apiRequest('/order/orders/queue'),
 
   // Client management
-  createInternalClient: (tableNumber) =>
+  createInternalClient: (tableNumber, menuId) =>
     apiRequest('/order/clients/internal/add', {
       method: 'POST',
-      body: JSON.stringify({ table_number: tableNumber }),
+      body: JSON.stringify({ table_number: tableNumber, menu_id: menuId }),
     }),
     
   // Alias for backward compatibility
-  addInternalClient: (tableNumber) =>
+  addInternalClient: (tableNumber, menuId) =>
     apiRequest('/order/clients/internal/add', {
       method: 'POST',
-      body: JSON.stringify({ table_number: tableNumber }),
+      body: JSON.stringify({ table_number: tableNumber, menu_id: menuId }),
     }),
 
   createExternalClient: (clientData) =>

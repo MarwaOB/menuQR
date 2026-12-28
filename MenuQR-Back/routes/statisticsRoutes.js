@@ -24,15 +24,16 @@ router.get('/analytics/orders', authenticateToken, async (req, res) => {
         COUNT(CASE WHEN type = 'internal' THEN 1 END) as internal_orders,
         COUNT(CASE WHEN type = 'external' THEN 1 END) as external_orders
       FROM ordertable
+      WHERE restaurant_id = $1
     `;
     
-    let currentParams = [];
+    let currentParams = [req.user.restaurant_id];
     let previousSql = currentSql;
-    let previousParams = [];
+    let previousParams = [req.user.restaurant_id];
 
     if (start_date && end_date) {
-      currentSql += ' WHERE DATE(created_at) BETWEEN $1 AND $2';
-      currentParams = [start_date, end_date];
+      currentSql += ' AND DATE(created_at) BETWEEN $2 AND $3';
+      currentParams = [req.user.restaurant_id, start_date, end_date];
       
       // Calculate previous period dates
       const startDateObj = new Date(start_date);
@@ -44,8 +45,9 @@ router.get('/analytics/orders', authenticateToken, async (req, res) => {
       const prevStartDate = new Date(prevEndDate);
       prevStartDate.setDate(prevStartDate.getDate() - daysDiff);
       
-      previousSql += ' WHERE DATE(created_at) BETWEEN $1 AND $2';
+      previousSql += ' AND DATE(created_at) BETWEEN $2 AND $3';
       previousParams = [
+        req.user.restaurant_id,
         prevStartDate.toISOString().split('T')[0],
         prevEndDate.toISOString().split('T')[0]
       ];
@@ -91,7 +93,7 @@ router.get('/analytics/orders', authenticateToken, async (req, res) => {
     res.status(200).json(result);
   } catch (err) {
     console.error('Error in GET /api/statistics/analytics/orders:', err);
-    res.status(500).json({ error: 'Failed to fetch order analytics', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch order analytics' });
   }
 });
 
@@ -107,24 +109,26 @@ router.get('/analytics/popular_dishes', authenticateToken, async (req, res) => {
         d.id, d.name, d.description, d.price,
         s.name as section_name,
         m.name as menu_name,
-        COALESCE(SUM(oi.quantity), 0) as total_ordered,
+        COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN oi.quantity ELSE 0 END), 0) as total_ordered,
         COUNT(DISTINCT o.id) as times_ordered
       FROM Dish d
-      JOIN Section s ON d.section_id = s.id
       JOIN Menu m ON d.menu_id = m.id
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = m.restaurant_id
       LEFT JOIN orderitem oi ON d.id = oi.dish_id
-      LEFT JOIN ordertable o ON oi.order_id = o.id AND o.status != 'cancelled'
+      LEFT JOIN ordertable o ON oi.order_id = o.id
+        AND o.status != 'cancelled' AND o.restaurant_id = m.restaurant_id
+      WHERE m.restaurant_id = $1
       GROUP BY d.id, d.name, d.description, d.price, s.name, m.name
       ORDER BY total_ordered DESC, times_ordered DESC
-      LIMIT $1
+      LIMIT $2
     `;
     
-    const { rows } = await db.query(sql, [parseInt(limit)]);
+    const { rows } = await db.query(sql, [req.user.restaurant_id, parseInt(limit)]);
     
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/statistics/analytics/popular_dishes:', err);
-    res.status(500).json({ error: 'Failed to fetch popular dishes', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch popular dishes' });
   }
 });
 
@@ -144,7 +148,8 @@ router.get('/analytics/revenue', authenticateToken, async (req, res) => {
       FROM ordertable o
       JOIN orderitem oi ON o.id = oi.order_id
       JOIN Dish d ON oi.dish_id = d.id
-      WHERE o.status = 'served'
+      JOIN Menu m ON m.id = d.menu_id AND m.restaurant_id = o.restaurant_id
+      WHERE o.restaurant_id = $1 AND o.status = 'served'
     `;
     
     let totalRevenueSql = `
@@ -152,19 +157,20 @@ router.get('/analytics/revenue', authenticateToken, async (req, res) => {
       FROM ordertable o
       JOIN orderitem oi ON o.id = oi.order_id
       JOIN Dish d ON oi.dish_id = d.id
-      WHERE o.status = 'served'
+      JOIN Menu m ON m.id = d.menu_id AND m.restaurant_id = o.restaurant_id
+      WHERE o.restaurant_id = $1 AND o.status = 'served'
     `;
     
-    let currentParams = [];
-    let totalCurrentParams = [];
+    let currentParams = [req.user.restaurant_id];
+    let totalCurrentParams = [req.user.restaurant_id];
     let totalPreviousParams = [];
 
     if (start_date && end_date) {
-      currentSql += ' AND DATE(o.created_at) BETWEEN $1 AND $2';
-      currentParams = [start_date, end_date];
+      currentSql += ' AND DATE(o.created_at) BETWEEN $2 AND $3';
+      currentParams = [req.user.restaurant_id, start_date, end_date];
       
-      totalRevenueSql += ' AND DATE(o.created_at) BETWEEN $1 AND $2';
-      totalCurrentParams = [start_date, end_date];
+      totalRevenueSql += ' AND DATE(o.created_at) BETWEEN $2 AND $3';
+      totalCurrentParams = [req.user.restaurant_id, start_date, end_date];
       
       // Calculate previous period for total revenue comparison
       const startDateObj = new Date(start_date);
@@ -195,10 +201,15 @@ router.get('/analytics/revenue', authenticateToken, async (req, res) => {
         FROM ordertable o
         JOIN OrderItem oi ON o.id = oi.order_id
         JOIN Dish d ON oi.dish_id = d.id
-        WHERE o.status = 'served' AND DATE(o.created_at) BETWEEN $1 AND $2
+        JOIN Menu m ON m.id = d.menu_id AND m.restaurant_id = o.restaurant_id
+        WHERE o.restaurant_id = $1 AND o.status = 'served'
+          AND DATE(o.created_at) BETWEEN $2 AND $3
       `;
       
-      const { rows: previousRevenueRows } = await db.query(previousRevenueSql, totalPreviousParams);
+      const { rows: previousRevenueRows } = await db.query(previousRevenueSql, [
+        req.user.restaurant_id,
+        ...totalPreviousParams
+      ]);
       
       const currentTotal = currentRevenueRows[0]?.total_revenue || 0;
       const previousTotal = previousRevenueRows[0]?.total_revenue || 0;
@@ -217,7 +228,7 @@ router.get('/analytics/revenue', authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in GET /api/statistics/analytics/revenue:', err);
-    res.status(500).json({ error: 'Failed to fetch revenue analytics', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch revenue analytics' });
   }
 });
 

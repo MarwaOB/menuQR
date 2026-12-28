@@ -294,11 +294,12 @@ const CustomerMenuPage = ({ id = 'current' }) => {
       const menuId = id === 'current' || !id ? menuData?.id || 1 : id;
 
       if (clientType === 'dine-in') {
-        clientResult = await orderAPI.createInternalClient(parseInt(tableNumber));
+        clientResult = await orderAPI.createInternalClient(parseInt(tableNumber), menuId);
       } else if (clientType === 'delivery') {
         clientResult = await orderAPI.createExternalClient({
           address: deliveryAddress,
           phone_number: phoneNumber,
+          menu_id: menuId,
         });
       }
 
@@ -318,7 +319,7 @@ const CustomerMenuPage = ({ id = 'current' }) => {
         ...(clientType === 'delivery' && { delivery_address: deliveryAddress }),
       };
 
-      const response = await orderAPI.create(orderData);
+      const response = await orderAPI.create(orderData, clientResult.session_token);
 
       if (!response || !response.order_id) {
         throw new Error('Failed to create order');

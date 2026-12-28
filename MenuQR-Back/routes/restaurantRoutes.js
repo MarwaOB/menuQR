@@ -51,7 +51,7 @@ router.get('/profile', authenticateToken, async (req, res) => {
     res.status(200).json(rows[0]);
   } catch (err) {
     console.error('Error in GET /api/restaurants/profile/:', err);
-    res.status(500).json({ error: 'Failed to fetch restaurant profile', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch restaurant profile' });
   }
 });
 
@@ -75,7 +75,7 @@ router.post('/profile/modify', authenticateToken, async (req, res) => {
     res.status(200).json({ message: 'Restaurant profile updated successfully' });
   } catch (err) {
     console.error('Error in POST /api/restaurant/profile/modify:', err);
-    res.status(500).json({ error: 'Failed to update restaurant profile', details: err.message });
+    res.status(500).json({ error: 'Failed to update restaurant profile' });
   }
 });
 
@@ -134,7 +134,7 @@ router.post('/logo/upload', authenticateToken, upload.single('logo'), async (req
     });
   } catch (err) {
     console.error('Error in POST /api/restaurant/logo/upload:', err);
-    res.status(500).json({ error: 'Failed to upload logo', details: err.message });
+    res.status(500).json({ error: 'Failed to upload logo' });
   }
 });
 
@@ -145,7 +145,13 @@ router.get('/:id/logo', authenticateToken, async (req, res) => {
   const { id } = req.params;
   
   try {
-    const { rows } = await db.query('SELECT image_url FROM RestaurantLogo WHERE restaurant_id = $1', [id]);
+    if (Number(id) !== Number(req.user.restaurant_id)) {
+      return res.status(404).json({ error: 'No logo found for this restaurant' });
+    }
+    const { rows } = await db.query(
+      'SELECT image_url FROM RestaurantLogo WHERE restaurant_id = $1',
+      [req.user.restaurant_id]
+    );
     
     if (rows.length === 0) {
       return res.status(404).json({ error: 'No logo found for this restaurant' });
@@ -154,7 +160,7 @@ router.get('/:id/logo', authenticateToken, async (req, res) => {
     res.status(200).json(rows[0]);
   } catch (err) {
     console.error('Error in GET /api/restaurant/:id/logo:', err);
-    res.status(500).json({ error: 'Failed to fetch restaurant logo', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch restaurant logo' });
   }
 });
 
@@ -170,8 +176,10 @@ router.get('/export/:menu_id', authenticateToken, async (req, res) => {
   const { menu_id } = req.params;
 
   try {
-    // Get complete menu data (no join, since Menu has no restaurant_id)
-    const { rows: menuRows } = await db.query('SELECT * FROM Menu WHERE id = $1', [menu_id]);
+    const { rows: menuRows } = await db.query(
+      'SELECT * FROM Menu WHERE id = $1 AND restaurant_id = $2',
+      [menu_id, req.user.restaurant_id]
+    );
 
     if (menuRows.length === 0) {
       return res.status(404).json({ error: 'Menu not found' });
@@ -180,11 +188,12 @@ router.get('/export/:menu_id', authenticateToken, async (req, res) => {
     const dishesSql = `
       SELECT d.*, s.name as section_name
       FROM Dish d
-      JOIN Section s ON d.section_id = s.id
-      WHERE d.menu_id = $1
+      JOIN Menu m ON m.id = d.menu_id
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = m.restaurant_id
+      WHERE d.menu_id = $1 AND m.restaurant_id = $2
       ORDER BY s.name, d.name
     `;
-    const { rows: dishesRows } = await db.query(dishesSql, [menu_id]);
+    const { rows: dishesRows } = await db.query(dishesSql, [menu_id, req.user.restaurant_id]);
 
     const exportData = {
       menu: menuRows[0],
@@ -196,7 +205,7 @@ router.get('/export/:menu_id', authenticateToken, async (req, res) => {
     res.status(200).json(exportData);
   } catch (err) {
     console.error('Error in GET /api/restaurant/export/:menu_id:', err);
-    res.status(500).json({ error: 'Failed to export menu', details: err.message });
+    res.status(500).json({ error: 'Failed to export menu' });
   }
 });
 
@@ -215,8 +224,8 @@ router.post('/import', authenticateToken, async (req, res) => {
       // Create new menu
       const menuName = new_name || menu_data.menu?.name || 'Imported menu';
       const { rows: [menu] } = await client.query(
-        'INSERT INTO Menu (name, date) VALUES ($1, $2) RETURNING id',
-        [menuName, new_date]
+        'INSERT INTO Menu (name, date, restaurant_id) VALUES ($1, $2, $3) RETURNING id',
+        [menuName, new_date, req.user.restaurant_id]
       );
 
       // --- Import sections if present and remap section_ids ---
@@ -224,10 +233,10 @@ router.post('/import', authenticateToken, async (req, res) => {
       if (Array.isArray(menu_data.sections)) {
         for (const section of menu_data.sections) {
           const { rows: [row] } = await client.query(
-            `INSERT INTO Section (name) VALUES ($1)
-             ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+            `INSERT INTO Section (name, restaurant_id) VALUES ($1, $2)
+             ON CONFLICT (restaurant_id, name) DO UPDATE SET name = EXCLUDED.name
              RETURNING id`,
-            [section.name]
+            [section.name, req.user.restaurant_id]
           );
           sectionIdMap[section.id] = row.id;
         }
@@ -236,10 +245,14 @@ router.post('/import', authenticateToken, async (req, res) => {
       // Import dishes, remapping section_id if needed
       for (const dish of menu_data.dishes) {
         const section_id = sectionIdMap[dish.section_id] || dish.section_id;
-        await client.query(
-          'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5)',
-          [dish.name, dish.description, dish.price, section_id, menu.id]
+        const insertedDish = await client.query(
+          `INSERT INTO Dish (name, description, price, section_id, menu_id)
+           SELECT $1, $2, $3, s.id, m.id
+           FROM Section s JOIN Menu m ON m.id = $5
+           WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6`,
+          [dish.name, dish.description, dish.price, section_id, menu.id, req.user.restaurant_id]
         );
+        if (insertedDish.rowCount === 0) throw new Error('Imported dish has an invalid section');
       }
 
       return menu.id;
@@ -253,7 +266,7 @@ router.post('/import', authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/restaurant/import:', err);
-    res.status(500).json({ error: 'Failed to import menu', details: err.message });
+    res.status(500).json({ error: 'Failed to import menu' });
   }
 });
 
@@ -273,21 +286,24 @@ router.get('/inventory/alerts', authenticateToken, async (req, res) => {
       SELECT * FROM (
         SELECT
           d.id, d.name, d.description, s.name as section_name,
-          COALESCE(SUM(oi.quantity), 0) as times_ordered,
+          COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN oi.quantity ELSE 0 END), 0) as times_ordered,
           MAX(o.created_at) as last_ordered,
           EXTRACT(DAY FROM NOW() - MAX(o.created_at))::int as days_since_last_order
         FROM Dish d
-        JOIN Section s ON d.section_id = s.id
+        JOIN Menu m ON m.id = d.menu_id
+        JOIN Section s ON d.section_id = s.id AND s.restaurant_id = m.restaurant_id
         LEFT JOIN OrderItem oi ON d.id = oi.dish_id
         LEFT JOIN OrderTable o ON oi.order_id = o.id AND o.status = 'served'
           AND o.created_at >= NOW() - make_interval(days => $1)
+          AND o.restaurant_id = m.restaurant_id
+        WHERE m.restaurant_id = $2
         GROUP BY d.id, s.name
       ) stats
       WHERE times_ordered < 3 OR days_since_last_order > $1 OR last_ordered IS NULL
       ORDER BY times_ordered ASC, days_since_last_order DESC NULLS FIRST
     `;
 
-    const { rows } = await db.query(sql, [days]);
+    const { rows } = await db.query(sql, [days, req.user.restaurant_id]);
 
     res.status(200).json({
       message: `Dishes with low orders in the last ${days} days`,
@@ -295,7 +311,7 @@ router.get('/inventory/alerts', authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in GET /api/restaurant/inventory/alerts:', err);
-    res.status(500).json({ error: 'Failed to fetch inventory alerts', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch inventory alerts' });
   }
 });
 
@@ -312,17 +328,23 @@ router.get('/backup', authenticateToken, async (req, res) => {
       'SELECT id, name, email, phone_number, address, description, created_at FROM Restaurant WHERE id = $1',
       [req.user.restaurant_id]
     );
-    const { rows: menus } = await db.query('SELECT * FROM Menu');
+    const { rows: menus } = await db.query(
+      'SELECT * FROM Menu WHERE restaurant_id = $1',
+      [req.user.restaurant_id]
+    );
     const { rows: dishes } = await db.query(`
       SELECT d.*, s.name as section_name
       FROM Dish d
-      JOIN Section s ON d.section_id = s.id
-    `);
+      JOIN Menu m ON m.id = d.menu_id
+      JOIN Section s ON d.section_id = s.id AND s.restaurant_id = m.restaurant_id
+      WHERE m.restaurant_id = $1
+    `, [req.user.restaurant_id]);
     const { rows: orders } = await db.query(`
       SELECT o.*, oi.dish_id, oi.quantity
       FROM OrderTable o
       JOIN OrderItem oi ON o.id = oi.order_id
-    `);
+      WHERE o.restaurant_id = $1
+    `, [req.user.restaurant_id]);
 
     const backupData = {
       restaurant: restaurant[0],
@@ -336,7 +358,7 @@ router.get('/backup', authenticateToken, async (req, res) => {
     res.status(200).json(backupData);
   } catch (err) {
     console.error('Error in GET /api/restaurant/backup:', err);
-    res.status(500).json({ error: 'Failed to create backup', details: err.message });
+    res.status(500).json({ error: 'Failed to create backup' });
   }
 });
 
@@ -353,13 +375,20 @@ router.post('/maintenance/cleanup', authenticateToken, async (req, res) => {
       const result = await client.query(
         `DELETE FROM OrderTable
          WHERE status IN ('served', 'cancelled')
+           AND restaurant_id = $2
            AND created_at < NOW() - make_interval(days => $1)`,
-        [days_old]
+        [days_old, req.user.restaurant_id]
       );
 
       // Clean up old client sessions
-      await client.query('DELETE FROM InternalClient WHERE created_at < NOW() - make_interval(days => $1)', [days_old]);
-      await client.query('DELETE FROM ExternalClient WHERE created_at < NOW() - make_interval(days => $1)', [days_old]);
+      await client.query(
+        'DELETE FROM InternalClient WHERE restaurant_id = $2 AND created_at < NOW() - make_interval(days => $1)',
+        [days_old, req.user.restaurant_id]
+      );
+      await client.query(
+        'DELETE FROM ExternalClient WHERE restaurant_id = $2 AND created_at < NOW() - make_interval(days => $1)',
+        [days_old, req.user.restaurant_id]
+      );
 
       return result.rowCount;
     });
@@ -370,7 +399,7 @@ router.post('/maintenance/cleanup', authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error in POST /api/restaurant/maintenance/cleanup:', err);
-    res.status(500).json({ error: 'Failed to cleanup old data', details: err.message });
+    res.status(500).json({ error: 'Failed to cleanup old data' });
   }
 });
 

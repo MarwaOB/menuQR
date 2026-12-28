@@ -31,6 +31,7 @@ router.get('/current', async (req, res) => {
         id,
         name,
         date,
+        restaurant_id,
         TO_CHAR(date, 'YYYY-MM-DD') as formatted_date
       FROM Menu
       ORDER BY date DESC
@@ -72,6 +73,7 @@ router.get('/current', async (req, res) => {
         d.price,
         di.image_url
       FROM Section s
+      JOIN Menu m ON m.id = $1 AND s.restaurant_id = m.restaurant_id
       LEFT JOIN Dish d ON s.id = d.section_id AND d.menu_id = $1
       LEFT JOIN DishImage di ON d.id = di.dish_id
       ORDER BY s.name, d.name
@@ -135,10 +137,7 @@ router.get('/current', async (req, res) => {
   } catch (err) {
     console.error('❌ Error in GET /api/menu/current:', err);
     console.error(err.stack);
-    res.status(500).json({
-      error: 'Failed to fetch current menu',
-      details: err.message
-    });
+    res.status(500).json({ error: 'Failed to fetch current menu' });
   }
 });
 
@@ -147,7 +146,7 @@ router.get('/current', async (req, res) => {
 // ======================
 
 // Get menu suggestions based on popular items
-router.get('/menuSuggestions', async (req, res) => {
+router.get('/menuSuggestions', authenticateToken, async (req, res) => {
   console.log('GET /api/menu/menuSuggestions - Request received');
 
 
@@ -161,15 +160,17 @@ router.get('/menuSuggestions', async (req, res) => {
       JOIN Section s ON d.section_id = s.id
       JOIN OrderItem oi ON d.id = oi.dish_id
       JOIN OrderTable o ON oi.order_id = o.id
+      JOIN Menu m ON m.id = d.menu_id
       WHERE  o.status = 'served'
         AND o.created_at >= NOW() - INTERVAL '30 days'
+        AND o.restaurant_id = $1 AND m.restaurant_id = $1
       GROUP BY d.id, s.id, s.name
       HAVING COUNT(oi.dish_id) >= 5
       ORDER BY order_frequency DESC, s.name
       LIMIT 20
     `;
 
-    const { rows } = await db.query(sql);
+    const { rows } = await db.query(sql, [req.user.restaurant_id]);
 
     res.status(200).json({
       message: 'Menu suggestions based on last 30 days',
@@ -177,7 +178,7 @@ router.get('/menuSuggestions', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in GET /api/menu/menu_suggestions:', err);
-    res.status(500).json({ error: 'Failed to fetch menu suggestions', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch menu suggestions' });
   }
 });
 
@@ -199,8 +200,8 @@ router.post('/add', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'INSERT INTO Menu (name, date) VALUES ($1, $2) RETURNING id';
-    const result = await db.query(sql, [name, date]);
+    const sql = 'INSERT INTO Menu (name, date, restaurant_id) VALUES ($1, $2, $3) RETURNING id';
+    const result = await db.query(sql, [name, date, req.user.restaurant_id]);
 
     if (result.rows.length === 0) {
       throw new Error('Failed to create menu - no ID returned');
@@ -215,7 +216,7 @@ router.post('/add', authenticateToken, async (req, res) => {
     if (err.code === '23505') {
       res.status(409).json({ error: 'Menu for this date already exists' });
     } else {
-      res.status(500).json({ error: 'Failed to create menu', details: err.message });
+      res.status(500).json({ error: 'Failed to create menu' });
     }
   }
 });
@@ -225,13 +226,13 @@ router.get('/allMenus', authenticateToken, async (req, res) => {
   console.log('GET /api/menu/allMenus - Request received');
 
   try {
-    const sql = 'SELECT * FROM Menu ORDER BY date DESC';
-    const { rows } = await db.query(sql);
+    const sql = 'SELECT * FROM Menu WHERE restaurant_id = $1 ORDER BY date DESC';
+    const { rows } = await db.query(sql, [req.user.restaurant_id]);
 
     res.status(200).json(rows);
   } catch (err) {
     console.error('Error in GET /api/menu/allMenus:', err);
-    res.status(500).json({ error: 'Failed to fetch menus', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch menus' });
   }
 });
 
@@ -242,7 +243,7 @@ router.get('/:menu_id', async (req, res) => {
   const { menu_id } = req.params;
 
   try {
-    const sql = 'SELECT * FROM Menu WHERE id = $1';
+    const sql = 'SELECT id, name, date FROM Menu WHERE id = $1';
     const { rows } = await db.query(sql, [menu_id]);
 
     if (rows.length === 0) {
@@ -252,7 +253,7 @@ router.get('/:menu_id', async (req, res) => {
     res.status(200).json(rows[0]);
   } catch (err) {
     console.error('Error in GET /api/menu/:menu_id:', err);
-    res.status(500).json({ error: 'Failed to fetch menu', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch menu' });
   }
 });
 
@@ -268,13 +269,16 @@ router.post('/modify', authenticateToken, async (req, res) => {
   }
 
   try {
-    const sql = 'UPDATE Menu SET name = $1, date = $2 WHERE id = $3';
-    await db.query(sql, [name, date, menu_id]);
+    const result = await db.query(
+      'UPDATE Menu SET name = $1, date = $2 WHERE id = $3 AND restaurant_id = $4',
+      [name, date, menu_id, req.user.restaurant_id]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ error: 'Menu not found' });
 
     res.status(200).json({ message: 'Menu updated successfully' });
   } catch (err) {
     console.error('Error in POST /api/menu/modify:', err);
-    res.status(500).json({ error: 'Failed to update menu', details: err.message });
+    res.status(500).json({ error: 'Failed to update menu' });
   }
 });
 
@@ -297,8 +301,22 @@ router.post('/delete', authenticateToken, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
 
-    // 1. Get all dishes in this menu
-    const { rows: dishes } = await client.query('SELECT id FROM Dish WHERE menu_id = $1', [menu_id]);
+    const { rows: ownedMenus } = await client.query(
+      'SELECT id FROM Menu WHERE id = $1 AND restaurant_id = $2 FOR UPDATE',
+      [menu_id, req.user.restaurant_id]
+    );
+    if (ownedMenus.length === 0) {
+      await client.query('ROLLBACK');
+      client.release();
+      client = null;
+      return res.status(404).json({ error: 'Menu not found' });
+    }
+
+    // 1. Get all dishes in this owned menu
+    const { rows: dishes } = await client.query(
+      'SELECT id FROM Dish WHERE menu_id = $1',
+      [menu_id]
+    );
     console.log(`Found ${dishes.length} dishes to delete for menu ${menu_id}`);
 
     // 2. Delete all dish images (both from storage and database)
@@ -337,7 +355,7 @@ router.post('/delete', authenticateToken, async (req, res) => {
     console.log(`Deleted ${dishes.length} dishes for menu ${menu_id}`);
 
     // 4. Finally delete the menu itself
-    await client.query('DELETE FROM Menu WHERE id = $1', [menu_id]);
+    await client.query('DELETE FROM Menu WHERE id = $1 AND restaurant_id = $2', [menu_id, req.user.restaurant_id]);
     console.log(`Deleted menu ${menu_id}`);
 
     // Commit transaction
@@ -357,7 +375,7 @@ router.post('/delete', authenticateToken, async (req, res) => {
       client = null;
     }
     console.error('Error in POST /api/menu/delete:', err);
-    res.status(500).json({ error: 'Failed to delete menu', details: err.message });
+    res.status(500).json({ error: 'Failed to delete menu' });
   }
 });
 
@@ -374,7 +392,7 @@ router.get('/:menu_id/full', async (req, res) => {
 
   try {
     // Get menu info
-    const menuSql = 'SELECT * FROM Menu WHERE id = $1';
+    const menuSql = 'SELECT id, name, date, restaurant_id FROM Menu WHERE id = $1';
     const { rows: menuRows } = await db.query(menuSql, [menu_id]);
 
     if (menuRows.length === 0) {
@@ -388,6 +406,7 @@ router.get('/:menu_id/full', async (req, res) => {
         d.id as dish_id, d.name as dish_name, d.description, d.price,
         di.image_url
       FROM Section s
+      JOIN Menu m ON m.id = $1 AND s.restaurant_id = m.restaurant_id
       LEFT JOIN Dish d ON s.id = d.section_id AND d.menu_id = $1
       LEFT JOIN DishImage di ON d.id = di.dish_id
       ORDER BY s.name, d.name
@@ -424,15 +443,16 @@ router.get('/:menu_id/full', async (req, res) => {
       }
     });
 
+    const { restaurant_id, ...publicMenu } = menuRows[0];
     const fullMenu = {
-      ...menuRows[0],
+      ...publicMenu,
       sections: Object.values(sections)
     };
 
     res.status(200).json(fullMenu);
   } catch (err) {
     console.error('Error in GET /api/menu/:menu_id/full:', err);
-    res.status(500).json({ error: 'Failed to fetch full menu', details: err.message });
+    res.status(500).json({ error: 'Failed to fetch full menu' });
   }
 });
 
@@ -462,13 +482,16 @@ router.post('/create-from-existing', authenticateToken, async (req, res) => {
 
     // 1. Create the new menu
     const menuResult = await client.query(
-      'INSERT INTO Menu (name, date) VALUES ($1, $2) RETURNING id',
-      [name, date]
+      'INSERT INTO Menu (name, date, restaurant_id) VALUES ($1, $2, $3) RETURNING id',
+      [name, date, req.user.restaurant_id]
     );
     const newMenuId = menuResult.rows[0].id;
 
     // 2. Get all sections for mapping categories
-    const { rows: sections } = await client.query('SELECT * FROM Section');
+    const { rows: sections } = await client.query(
+      'SELECT * FROM Section WHERE restaurant_id = $1',
+      [req.user.restaurant_id]
+    );
     const sectionMap = {};
     sections.forEach(section => {
       sectionMap[section.name] = section.id;
@@ -486,10 +509,15 @@ router.post('/create-from-existing', authenticateToken, async (req, res) => {
 
       // Insert the dish
       const dishResult = await client.query(
-        'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-        [dish.name, dish.description, dish.price, sectionId, newMenuId]
+        `INSERT INTO Dish (name, description, price, section_id, menu_id)
+         SELECT $1, $2, $3, s.id, m.id
+         FROM Section s JOIN Menu m ON m.id = $5
+         WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6
+         RETURNING id`,
+        [dish.name, dish.description, dish.price, sectionId, newMenuId, req.user.restaurant_id]
       );
 
+      if (dishResult.rows.length === 0) throw Object.assign(new Error('Invalid section'), { code: 'INVALID_SECTION' });
       const newDishId = dishResult.rows[0].id;
 
       // If dish has an image and it's not a new dish, we might want to copy the image
@@ -521,10 +549,8 @@ router.post('/create-from-existing', authenticateToken, async (req, res) => {
     if (err.code === '23505') {
       res.status(409).json({ error: 'Menu for this date already exists' });
     } else {
-      res.status(500).json({
-        error: 'Failed to create menu from existing',
-        details: err.message
-      });
+      if (err.code === 'INVALID_SECTION') return res.status(400).json({ error: 'Invalid section' });
+      res.status(500).json({ error: 'Failed to create menu from existing' });
     }
   }
 });
@@ -546,16 +572,19 @@ router.post('/copy-with-modifications', authenticateToken, async (req, res) => {
     await client.query('BEGIN');
 
     // Get source menu info
-    const { rows: sourceMenu } = await client.query('SELECT * FROM Menu WHERE id = $1', [source_menu_id]);
+    const { rows: sourceMenu } = await client.query(
+      'SELECT * FROM Menu WHERE id = $1 AND restaurant_id = $2',
+      [source_menu_id, req.user.restaurant_id]
+    );
     if (sourceMenu.length === 0) {
-      throw new Error('Source menu not found');
+      throw Object.assign(new Error('Source menu not found'), { code: 'NOT_FOUND' });
     }
 
     // Create new menu
     const menuName = new_name || `${sourceMenu[0].name} - Copy`;
     const newMenuResult = await client.query(
-      'INSERT INTO Menu (name, date) VALUES ($1, $2) RETURNING id',
-      [menuName, new_date]
+      'INSERT INTO Menu (name, date, restaurant_id) VALUES ($1, $2, $3) RETURNING id',
+      [menuName, new_date, req.user.restaurant_id]
     );
     const new_menu_id = newMenuResult.rows[0].id;
 
@@ -594,10 +623,14 @@ router.post('/copy-with-modifications', authenticateToken, async (req, res) => {
         section_id: dish.section_id
       };
 
-      await client.query(
-        'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5)',
-        [dishData.name, dishData.description, dishData.price, dishData.section_id, new_menu_id]
+      const insertedDish = await client.query(
+        `INSERT INTO Dish (name, description, price, section_id, menu_id)
+         SELECT $1, $2, $3, s.id, m.id
+         FROM Section s JOIN Menu m ON m.id = $5
+         WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6`,
+        [dishData.name, dishData.description, dishData.price, dishData.section_id, new_menu_id, req.user.restaurant_id]
       );
+      if (insertedDish.rowCount === 0) throw Object.assign(new Error('Invalid section'), { code: 'INVALID_SECTION' });
 
       dishesProcessed++;
     }
@@ -605,7 +638,10 @@ router.post('/copy-with-modifications', authenticateToken, async (req, res) => {
     // Add new dishes
     if (new_dishes && new_dishes.length > 0) {
       // Get sections for mapping
-      const { rows: sections } = await client.query('SELECT * FROM Section');
+      const { rows: sections } = await client.query(
+        'SELECT * FROM Section WHERE restaurant_id = $1',
+        [req.user.restaurant_id]
+      );
       const sectionMap = {};
       sections.forEach(section => {
         sectionMap[section.name] = section.id;
@@ -614,10 +650,14 @@ router.post('/copy-with-modifications', authenticateToken, async (req, res) => {
       for (const newDish of new_dishes) {
         const sectionId = sectionMap[newDish.category] || sectionMap[Object.keys(sectionMap)[0]];
 
-        await client.query(
-          'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5)',
-          [newDish.name, newDish.description, newDish.price, sectionId, new_menu_id]
+        const insertedDish = await client.query(
+          `INSERT INTO Dish (name, description, price, section_id, menu_id)
+           SELECT $1, $2, $3, s.id, m.id
+           FROM Section s JOIN Menu m ON m.id = $5
+           WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6`,
+          [newDish.name, newDish.description, newDish.price, sectionId, new_menu_id, req.user.restaurant_id]
         );
+        if (insertedDish.rowCount === 0) throw Object.assign(new Error('Invalid section'), { code: 'INVALID_SECTION' });
 
         dishesProcessed++;
       }
@@ -640,10 +680,9 @@ router.post('/copy-with-modifications', authenticateToken, async (req, res) => {
       client = null;
     }
     console.error('Error in POST /api/menu/copy-with-modifications:', err);
-    res.status(500).json({
-      error: 'Failed to copy menu with modifications',
-      details: err.message
-    });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Source menu not found' });
+    if (err.code === 'INVALID_SECTION') return res.status(400).json({ error: 'Invalid section' });
+    res.status(500).json({ error: 'Failed to copy menu with modifications' });
   }
 });
 
@@ -664,26 +703,36 @@ router.post('/copy', authenticateToken, async (req, res) => {
     await client.query('BEGIN');
 
     // Get source menu info
-    const { rows: sourceMenu } = await client.query('SELECT * FROM Menu WHERE id = $1', [source_menu_id]);
+    const { rows: sourceMenu } = await client.query(
+      'SELECT * FROM Menu WHERE id = $1 AND restaurant_id = $2',
+      [source_menu_id, req.user.restaurant_id]
+    );
     if (sourceMenu.length === 0) {
-      throw new Error('Source menu not found');
+      throw Object.assign(new Error('Source menu not found'), { code: 'NOT_FOUND' });
     }
 
     // Create new menu
     const menuName = new_name || `${sourceMenu[0].name} - Copy`;
     const newMenuResult = await client.query(
-      'INSERT INTO Menu (name, date) VALUES ($1, $2) RETURNING id',
-      [menuName, new_date]
+      'INSERT INTO Menu (name, date, restaurant_id) VALUES ($1, $2, $3) RETURNING id',
+      [menuName, new_date, req.user.restaurant_id]
     );
     const new_menu_id = newMenuResult.rows[0].id;
 
     // Copy all dishes
-    const { rows: dishes } = await client.query('SELECT * FROM Dish WHERE menu_id = $1', [source_menu_id]);
+    const { rows: dishes } = await client.query(
+      'SELECT * FROM Dish WHERE menu_id = $1',
+      [source_menu_id]
+    );
     for (const dish of dishes) {
-      await client.query(
-        'INSERT INTO Dish (name, description, price, section_id, menu_id) VALUES ($1, $2, $3, $4, $5)',
-        [dish.name, dish.description, dish.price, dish.section_id, new_menu_id]
+      const insertedDish = await client.query(
+        `INSERT INTO Dish (name, description, price, section_id, menu_id)
+         SELECT $1, $2, $3, s.id, m.id
+         FROM Section s JOIN Menu m ON m.id = $5
+         WHERE s.id = $4 AND s.restaurant_id = $6 AND m.restaurant_id = $6`,
+        [dish.name, dish.description, dish.price, dish.section_id, new_menu_id, req.user.restaurant_id]
       );
+      if (insertedDish.rowCount === 0) throw Object.assign(new Error('Invalid section'), { code: 'INVALID_SECTION' });
     }
 
     await client.query('COMMIT');
@@ -702,7 +751,9 @@ router.post('/copy', authenticateToken, async (req, res) => {
       client = null;
     }
     console.error('Error in POST /api/menu/copy:', err);
-    res.status(500).json({ error: 'Failed to copy menu', details: err.message });
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'Source menu not found' });
+    if (err.code === 'INVALID_SECTION') return res.status(400).json({ error: 'Invalid section' });
+    res.status(500).json({ error: 'Failed to copy menu' });
   }
 });
 

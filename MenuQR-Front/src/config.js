@@ -2,7 +2,7 @@
 const config = {
   // Use environment variable if available, otherwise use production backend
   API_BASE_URL: import.meta.env.VITE_API_URL || 'https://menuqr-i2a0.onrender.com/api',
-  FRONTEND_BASE_URL: import.meta.env.VITE_FRONTEND_URL || 'https://elegant-paprenjak-543345.netlify.app',
+  FRONTEND_BASE_URL: import.meta.env.VITE_FRONTEND_URL || 'https://menus-qr.netlify.app',
 };
 
 // Validate API base URL
