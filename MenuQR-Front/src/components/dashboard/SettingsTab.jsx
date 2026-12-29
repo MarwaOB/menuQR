@@ -10,6 +10,8 @@ import LogoUploader from '../UI/LogoUploader';
 const SettingsTab = () => {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState({ type: null, message: '' });
 
@@ -102,6 +104,8 @@ const SettingsTab = () => {
 
   useEffect(() => {
     const fetchProfileAndLogo = async () => {
+      setLoading(true);
+      setLoadError(false);
       try {
         const data = await restaurantAPI.getProfile();
         setFormData({
@@ -123,12 +127,13 @@ const SettingsTab = () => {
         }
       } catch(error){
         console.error('Error fetching profile:', error);
+        setLoadError(true);
       } finally {
         setLoading(false);
       }
     };
     fetchProfileAndLogo();
-  }, [])
+  }, [retryCount])
 
 
   // Status message component
@@ -172,6 +177,16 @@ const SettingsTab = () => {
       {/* Status Message */}
       {submitStatus.type && <StatusMessage status={submitStatus} />}
       
+      {loading ? (
+        <p role="status">{t('common.loading')}</p>
+      ) : loadError ? (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4" role="alert">
+          <p>{t('common.load_error')}</p>
+          <MyButton type="button" onClick={() => setRetryCount((count) => count + 1)} className="mt-3">
+            {t('common.retry')}
+          </MyButton>
+        </div>
+      ) : (
       <form onSubmit={handleSubmit} className="space-y-6">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-start">
           <div className="md:col-span-2 space-y-4">
@@ -240,10 +255,11 @@ const SettingsTab = () => {
           />
         </div>
 
-        <MyButton type="submit" onClick={handleSubmit} className="bg-yellow-400 hover:bg-yellow-500 text-white">
+        <MyButton type="submit" className="bg-yellow-400 hover:bg-yellow-500 text-white">
           {t('update')}
         </MyButton>
       </form>
+      )}
     </div>
   );
 };

@@ -18,6 +18,7 @@ export default function OrdersTab() {
   const isRTL = i18n.language === 'ar';
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortConfig, setSortConfig] = useState({ key: 'createdAt', direction: 'desc' });
@@ -229,9 +230,10 @@ export default function OrdersTab() {
         .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
       
       setOrders(validOrders);
+      setFetchError(false);
     } catch (error) {
       console.error('Error in fetchOrders:', error);
-      setOrders([]);
+      setFetchError(true);
     } finally {
       setLoading(false);
     }
@@ -599,11 +601,20 @@ export default function OrdersTab() {
         </div>
       </div>
 
+      {fetchError && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-4" role="alert">
+          <p>{t('common.load_error')}</p>
+          <button type="button" className="rounded-lg border border-red-300 px-4 py-2" onClick={fetchOrders}>
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+
       {loading ? (
         <div className="flex justify-center items-center h-64">
           <FaSpinner className="animate-spin text-2xl text-blue-500" />
         </div>
-      ) : (
+      ) : fetchError && orders.length === 0 ? null : (
         <div className="bg-white rounded-lg shadow overflow-hidden">
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-gray-200">
