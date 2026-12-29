@@ -25,13 +25,12 @@ router.get('/current', async (req, res) => {
     const todayLocalStr = today.toLocaleDateString('en-CA');
     console.log(`Server's local date: ${todayLocalStr}`);
 
-    // First get ALL menus with formatted dates
+    // First get ALL menus with formatted dates.
     const { rows: allMenus } = await db.query(`
       SELECT
         id,
         name,
         date,
-        restaurant_id,
         TO_CHAR(date, 'YYYY-MM-DD') as formatted_date
       FROM Menu
       ORDER BY date DESC
@@ -72,10 +71,10 @@ router.get('/current', async (req, res) => {
         d.description,
         d.price,
         di.image_url
-      FROM Section s
-      JOIN Menu m ON m.id = $1 AND s.restaurant_id = m.restaurant_id
-      LEFT JOIN Dish d ON s.id = d.section_id AND d.menu_id = $1
+      FROM Dish d
+      JOIN Section s ON s.id = d.section_id
       LEFT JOIN DishImage di ON d.id = di.dish_id
+      WHERE d.menu_id = $1
       ORDER BY s.name, d.name
     `;
 
