@@ -209,6 +209,8 @@
     "loading": "Loading...",
     "success": "Success!",
     "error": "Error",
+    "load_error": "Could not load data. Please try again.",
+    "retry": "Retry",
     "warning": "Warning",
     "info": "Info",
     "yes": "Yes",

@@ -17,9 +17,13 @@ const MenuDetailsPage = () => {
   const [dishes, setDishes] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
     const fetchMenuDetails = async () => {
+      setLoading(true);
+      setLoadError(false);
       try {
         const data = await menuAPI.getFull(id);
 
@@ -42,12 +46,13 @@ const MenuDetailsPage = () => {
         setDishes(allDishes);
       } catch (err) {
         console.error(err);
+        setLoadError(true);
       } finally {
         setLoading(false);
       }
     };
     fetchMenuDetails();
-  }, [id]);
+  }, [id, retryCount]);
 
   // Build categories for filter bar
   const categories = ['All', ...sections.map((section) => section.name)];
@@ -93,33 +98,41 @@ const MenuDetailsPage = () => {
       <h2 className="text-3xl font-bold text-red-500">{t('dishes')}</h2>
 
       {/* Filters */}
-      <CategoryFilterBar
-        categories={categories}
-        selectedCategory={selectedCategory}
-        onChange={setSelectedCategory}
-      />
+      {loading ? (
+        <p role="status">{t('loading')}</p>
+      ) : loadError ? (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4" role="alert">
+          <p>{t('common.load_error')}</p>
+          <MyButton type="button" onClick={() => setRetryCount((count) => count + 1)} className="mt-3">
+            {t('common.retry')}
+          </MyButton>
+        </div>
+      ) : (
+        <>
+          <CategoryFilterBar
+            categories={categories}
+            selectedCategory={selectedCategory}
+            onChange={setSelectedCategory}
+          />
 
-      {/* Dishes */}
-      <div className="space-y-4">
-        {loading ? (
-          <p>{t('loading')}</p>
-        ) : filteredDishes.length > 0 ? (
-          filteredDishes.map((dish) => (
-            <DishCard
-              key={dish.id}
-              image={dish.images && dish.images.length > 0 ? dish.images[0] : null}
-              name={dish.name}
-              description={dish.description}
-              price={dish.price}
-              showActions={false}
-            />
-          ))
-        ) : (
-          <p className="text-gray-400 italic text-sm">
-            {t('no_dishes_found')}
-          </p>
-        )}
-      </div>
+          <div className="space-y-4">
+            {filteredDishes.length > 0 ? (
+              filteredDishes.map((dish) => (
+                <DishCard
+                  key={dish.id}
+                  image={dish.images && dish.images.length > 0 ? dish.images[0] : null}
+                  name={dish.name}
+                  description={dish.description}
+                  price={dish.price}
+                  showActions={false}
+                />
+              ))
+            ) : (
+              <p className="text-gray-400 italic text-sm">{t('no_dishes_found')}</p>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 };
