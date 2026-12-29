@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'react-toastify';
-import { Check } from 'lucide-react';
+import { Check, RotateCcw } from 'lucide-react';
 import { restaurantAPI } from '../../utils/api';
 import InputField from '../UI/InputField';
 import LogoUploader from '../UI/LogoUploader';
@@ -25,6 +25,7 @@ function Section({ title, hint, children }) {
 const SettingsTab = () => {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [progress, setProgress] = useState('');
 
@@ -81,34 +82,38 @@ const SettingsTab = () => {
     }
   };
 
-  useEffect(() => {
-    const fetchProfileAndLogo = async () => {
-      try {
-        const data = await restaurantAPI.getProfile();
-        setFormData({
-          restaurant_id: data.id || null,
-          restaurantName: data.name || '',
-          email: data.email || '',
-          phone: data.phone_number || '',
-          address: data.address || '',
-          description: data.description || '',
-        });
-        if (data.id) {
-          try {
-            const logoData = await restaurantAPI.getLogo(data.id);
-            setLogoPreview(logoData.image_url || null);
-          } catch (logoError) {
-            console.log('No logo found or error fetching logo:', logoError);
-          }
+  const fetchProfileAndLogo = useCallback(async () => {
+    setLoading(true);
+    setLoadError(false);
+    try {
+      const data = await restaurantAPI.getProfile();
+      setFormData({
+        restaurant_id: data.id || null,
+        restaurantName: data.name || '',
+        email: data.email || '',
+        phone: data.phone_number || '',
+        address: data.address || '',
+        description: data.description || '',
+      });
+      if (data.id) {
+        try {
+          const logoData = await restaurantAPI.getLogo(data.id);
+          setLogoPreview(logoData.image_url || null);
+        } catch (logoError) {
+          console.log('No logo found or error fetching logo:', logoError);
         }
-      } catch (error) {
-        console.error('Error fetching profile:', error);
-      } finally {
-        setLoading(false);
       }
-    };
-    fetchProfileAndLogo();
+    } catch (error) {
+      console.error('Error fetching profile:', error);
+      setLoadError(true);
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchProfileAndLogo();
+  }, [fetchProfileAndLogo]);
 
   return (
     <div>
@@ -123,6 +128,14 @@ const SettingsTab = () => {
             </div>
           ))}
           <span className="sr-only" role="status">{t('common.loading')}</span>
+        </div>
+      ) : loadError ? (
+        <div className="panel flex flex-col items-start gap-4 p-8" role="alert">
+          <p className="font-display text-2xl">{t('common.load_error')}</p>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={fetchProfileAndLogo}>
+            <RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />
+            {t('dashboard.retry')}
+          </button>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="panel">

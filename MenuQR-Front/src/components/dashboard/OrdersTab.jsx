@@ -90,6 +90,7 @@ export default function OrdersTab() {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -168,9 +169,10 @@ export default function OrdersTab() {
       );
       setOrders(withItems.filter(Boolean));
       setLastUpdated(new Date());
+      setFetchError(false);
     } catch (error) {
       console.error('Error in fetchOrders:', error);
-      if (!background) setOrders([]);
+      setFetchError(true);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -437,12 +439,22 @@ export default function OrdersTab() {
         </div>
       </div>
 
+      {fetchError && (
+        <div className="panel mb-5 flex flex-wrap items-center justify-between gap-4 p-4" role="alert">
+          <p className="text-sm text-ink-soft">{t('common.load_error')}</p>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => fetchOrders({ background: true })}>
+            <RotateCw size={15} strokeWidth={1.75} aria-hidden="true" />
+            {t('dashboard.retry')}
+          </button>
+        </div>
+      )}
+
       {loading ? (
         <>
           <span className="sr-only" role="status">{t('common.loading')}</span>
           <TableSkeleton />
         </>
-      ) : visibleOrders.length === 0 ? (
+      ) : fetchError && orders.length === 0 ? null : visibleOrders.length === 0 ? (
         <div className="panel flex flex-col items-center gap-3 px-6 py-16 text-center">
           <span className="flex h-12 w-12 items-center justify-center rounded-full bg-cream text-muted" aria-hidden="true">
             <Inbox size={22} strokeWidth={1.5} />
